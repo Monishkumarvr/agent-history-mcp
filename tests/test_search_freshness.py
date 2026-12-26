@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent_history_mcp import server
-from agent_history_mcp.graph import HistoryGraphIndex
+from agent_history_mcp.graph import HistoryGraphIndex, RefreshStats
 from agent_history_mcp.search import search_smart
 from agent_history_mcp.sources.codex import CodexAdapter
 from test_graph import _append_jsonl, _codex_msg
@@ -41,6 +41,9 @@ class SearchFreshnessTests(unittest.TestCase):
 
     def ids(self, query):
         return sorted(h.session_id for h in search_smart(self.index, query, ["codex"], 5))
+
+    def pending(self):
+        return self.index._count_pending(*self.index._discover(self.adapters, RefreshStats()))
 
     def fts(self, query):
         return self.index.conn.execute("SELECT COUNT(*) FROM msg_fts WHERE msg_fts MATCH ?", (query,)).fetchone()[0]
@@ -88,12 +91,12 @@ class SearchFreshnessTests(unittest.TestCase):
     def test_text_index_follows_added_changed_and_removed_files(self):
         self.assertEqual((self.fts("walrus"), self.fts("pelican")), (2, 2))
         _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))
-        self.assertEqual(self.index.pending_changes(self.adapters), 1)
+        self.assertEqual(self.pending(), 1)
         self.index.refresh(adapters=self.adapters)
         self.assertEqual((self.fts("walrus"), self.fts("ostrich")), (2, 1))
         self.second.unlink()
         self.index.refresh(adapters=self.adapters)
-        self.assertEqual((self.fts("pelican"), self.index.pending_changes(self.adapters)), (0, 0))
+        self.assertEqual((self.fts("pelican"), self.pending()), (0, 0))
 
     def test_a_failed_read_keeps_the_indexed_copy(self):
         _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))
@@ -114,7 +117,7 @@ class SearchFreshnessTests(unittest.TestCase):
         _append_jsonl(self.first, _codex_msg("user", "and the heron exporter"))
         with mock.patch.object(self.adapters[0], "parse", side_effect=ValueError("bad")):
             self.index.refresh(adapters=self.adapters)
-        self.assertEqual((self.fts("walrus"), self.index.pending_changes(self.adapters)), (2, 0))
+        self.assertEqual((self.fts("walrus"), self.pending()), (2, 0))
 
     def test_catches_up_when_an_older_version_wrote_the_index(self):
         self.index.conn.executescript("DELETE FROM msg_fts; DELETE FROM fts_state;")
@@ -152,16 +155,15 @@ class SearchFreshnessTests(unittest.TestCase):
                "PYTHONPATH": str(Path(server.__file__).resolve().parents[1])}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(HistoryGraphIndex, "search", side_effect=AssertionError("used the graph")), \
+                mock.patch.object(HistoryGraphIndex, "_discover", side_effect=AssertionError("checked every file")), \
                 mock.patch.multiple(server, _graph_index=self.index, _adapters=self.adapters, _refresher=None):
-            self.assertNotIn("Index last updated", server.search_history("walrus"))
             _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))
             out = server.search_history("walrus")
             self.assertIn("walrus importer needs a retry", out)
-            self.assertIn("1 changed history file(s)", out)
+            self.assertIn("Index last updated", out)
             self.assertEqual(server._refresher.wait(60), 0)
-            out = server.search_history("ostrich")
-            self.assertIn("ostrich exporter", out)
-            self.assertNotIn("Index last updated", out)
+            self.assertIn("ostrich exporter", server.search_history("ostrich"))
+            self.assertEqual(server._refresher.wait(60), 0)
 
 
 if __name__ == "__main__":

@@ -65,15 +65,13 @@ def _refresh_in_background() -> str:
 
     The calling agent's own transcript has always just changed, so waiting meant re-reading a large
     file on every search. A separate process does it, not a thread: parsing would hold Python's
-    global lock and slow the search down. Returns a note for the caller, or "" if nothing is pending.
+    global lock and slow the search down. That process also looks for changed files: checking every
+    history file here took 2.5 s, against 0.1 s for the search. Returns a note for the caller.
     """
     global _refresher
     index = _get_graph_index()
     if not index.searchable():
         _refresh_history_index()  # first run: there is nothing to answer from yet
-        return ""
-    pending = index.pending_changes(_get_adapters())
-    if not pending:
         return ""
     if _refresher is None or _refresher.poll() is not None:
         _refresher = subprocess.Popen(
@@ -83,8 +81,8 @@ def _refresh_in_background() -> str:
         )
     minutes = max(0, time.time() - index.last_indexed_at()) / 60
     return (
-        f"\n(Index last updated {minutes:.0f} min ago. {pending} changed history file(s) are being added now, so the "
-        "newest messages may be missing. For the current session use session_recall.)"
+        f"\n(Index last updated {minutes:.0f} min ago. Anything newer is being added now and may be missing here. "
+        "For the current session use session_recall.)"
     )
 
 

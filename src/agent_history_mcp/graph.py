@@ -578,10 +578,6 @@ class HistoryGraphIndex:
             raise
         return stats
 
-    def pending_changes(self, adapters: list[SourceAdapter]) -> int:
-        """How many history files changed since they were last indexed (reads metadata only, no parsing)."""
-        return self._count_pending(*self._discover(adapters, RefreshStats()))
-
     def _known_files(self) -> dict[str, sqlite3.Row]:
         rows = self.conn.execute("SELECT path, source, session_key, change_token FROM files").fetchall()
         return {row["path"]: row for row in rows}
