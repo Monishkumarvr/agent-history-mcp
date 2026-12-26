@@ -188,7 +188,7 @@ def save_checkpoint(index: HistoryGraphIndex, note: str, project: str | None = N
     content = (
         f"# Checkpoint for {root}\n"
         f"Saved: {now.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
-        f"Note: {note.strip()}\n"
+        f"Note: {redact(note.strip())}\n"
         f"{_CHECKPOINT_SPLIT}{brief}\n"
     )
     directory = checkpoint_dir(root)

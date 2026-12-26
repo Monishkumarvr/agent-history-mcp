@@ -88,6 +88,13 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(handoff_file.exists())
         self.assertIn("Second note", handoff_file.read_text(encoding="utf-8"))
 
+    def test_checkpoint_note_is_redacted_on_disk(self):
+        save_checkpoint(self.index, "Paused: password=hunter2secret", self.project, apply=True)
+        for path in (latest_checkpoint(self.project)[0], Path(self.project) / ".agent-context" / "HANDOFF.md"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("hunter2secret", text)
+            self.assertIn("Paused: password=[REDACTED]", text)
+
 
 class SessionStartHookTests(unittest.TestCase):
     def test_hook_emits_additional_context_for_other_agents(self):
