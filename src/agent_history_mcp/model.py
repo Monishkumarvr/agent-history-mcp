@@ -406,7 +406,8 @@ def output_text(output) -> str:
 class SessionBuilder:
     """Accumulates messages and events for one session in arrival order."""
 
-    def __init__(self, source: str, session_id: str, path: str = ""):
+    def __init__(self, source: str, session_id: str, path: str = "", full_output: bool = False):
+        self.full_output = full_output  # keep whole tool outputs, unredacted: only for reading one session, never for the index
         self.source = source
         self.session_id = session_id
         self.path = path
@@ -546,7 +547,7 @@ class SessionBuilder:
         if call and call.meta.get("sidechain"):
             meta["sidechain"] = True
         return self._append(Event(
-            0, iso, "tool_result", redact(text[:_TOOL_TEXT]), tool=tool, canon_tool=canon,
+            0, iso, "tool_result", text if self.full_output else redact(text[:_TOOL_TEXT]), tool=tool, canon_tool=canon,
             command=call.command if call else "", cmd_sig=call.cmd_sig if call else "",
             paths=list(call.paths) if call else [], is_error=bool(is_error),
             exit_code=exit_code, call_id=call_id or "", meta=meta,

@@ -1,16 +1,17 @@
 """
 Search across unified session message lists.
 
-Three-layer approach:
-  1. FTS5 (stdlib sqlite3): BM25 ranking, multi-word AND, phrase search, prefix search
-  2. Session density scoring: match_count / total_messages ranks sessions by topic relevance
-  3. Answer-aware context: returns Q/A pairs (problem + solution) instead of +/-N neighbours
-  4. rapidfuzz fallback: handles typos and 0-result FTS5 queries
+  1. FTS5 (stdlib sqlite3): any of the query's words may match, and BM25 (SQLite's relevance
+     score: rare words count more, long messages count less) ranks the messages. A session is
+     as good as its single best message.
+  2. Answer-aware context: returns Q/A pairs (problem + solution) instead of +/-N neighbours
+  3. rapidfuzz fallback: when no word matches anywhere, or Python was built without FTS5
 """
 
 from __future__ import annotations
 import sqlite3
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass
 
 
 # Data model
@@ -26,11 +27,6 @@ class SearchHit:
     question_ts:   str | None
     answer_text:   str | None    # assistant-side message text (may be None at session boundary)
     answer_ts:     str | None
-    density_score: float = 0.0
-    graph_score:   float = 0.0
-    matched_topics: list[str] = field(default_factory=list)
-    related_topics: list[str] = field(default_factory=list)
-    why: str | None = None
 
 
 # Private helper: answer-aware Q&A pair
@@ -68,111 +64,73 @@ def _build_qa_pair(
     return question, answer
 
 
-# FTS5 index
-
-def build_fts_index(sessions: list[dict]) -> sqlite3.Connection | None:
-    """
-    Build an in-memory SQLite FTS5 index over all messages.
-    Returns None if FTS5 is unavailable in this Python build (extremely rare).
-    """
-    try:
-        conn = sqlite3.connect(":memory:", check_same_thread=False)
-        conn.execute("""
-            CREATE VIRTUAL TABLE msg_fts USING fts5(
-                text,
-                session_id  UNINDEXED,
-                source      UNINDEXED,
-                role        UNINDEXED,
-                msg_idx     UNINDEXED
-            )
-        """)
-        conn.executemany(
-            "INSERT INTO msg_fts(text, session_id, source, role, msg_idx) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                (msg["text"], session["session_id"], session["source"],
-                 msg["role"], idx)
-                for session in sessions
-                for idx, msg in enumerate(session["messages"])
-            ),
-        )
-        conn.commit()
-        return conn
-    except sqlite3.OperationalError:
-        return None
-
-
 # FTS5 search
 
+_STOP_WORDS = frozenset(
+    "the a an and or of to in on for with by from is are was were be it its "
+    "this that not when then only into per vs at as".split()
+)
+
+
+def _fts_query(query: str) -> str:
+    """
+    'fix auth/login timeout' -> '"fix" OR "auth" OR "login" OR "timeout"'.
+
+    Quoting each word keeps punctuation from being read as FTS5 syntax. OR is there because the
+    words of a query are usually spread over several messages of the right session.
+    """
+    # Marks (category M) are Hindi vowel signs and separate accents: part of the word, though not "alnum".
+    spaced = "".join(c if c.isalnum() or c == "_" or unicodedata.category(c)[0] == "M" else " " for c in query.lower())
+    words = list(dict.fromkeys(spaced.split()))
+    useful = [w for w in words if len(w) > 1 and w not in _STOP_WORDS]
+    return " OR ".join(f'"{w}"' for w in useful or words)
+
+
 def search_fts(
-    conn: sqlite3.Connection,
+    index,
     query: str,
-    session_map: dict,
     sources: list[str],
     max_results: int,
+    project: str | None = None,
 ) -> list[SearchHit]:
     """
-    BM25-ranked FTS5 search -> density scoring -> answer-aware Q&A pairs.
-    Raises sqlite3.OperationalError on malformed query (caller handles it).
+    Sessions ordered by their best BM25-ranked message, each with its Q&A pair.
+    Raises sqlite3.OperationalError if this Python has no FTS5 (caller handles it).
     """
-    sources_set = set(sources)
-
-    rows = conn.execute(
-        "SELECT session_id, source, role, msg_idx, rank "
-        "FROM msg_fts WHERE msg_fts MATCH ? ORDER BY rank",
-        (query,),
+    match = _fts_query(query)
+    if not match:
+        return []
+    rows = index.conn.execute(
+        "SELECT source, session_id, role, msg_idx, rank FROM msg_fts WHERE msg_fts MATCH ?", (match,)
     ).fetchall()
 
-    # Filter to requested sources
-    rows = [r for r in rows if r[1] in sources_set]
-    if not rows:
-        return []
+    # Newest session first, so equal ranks resolve the same way on every machine.
+    sessions = index.session_rows(sources, project, order="session_date DESC, ended_at DESC")
+    position = {(s["source"], s["session_id"]): i for i, s in enumerate(sessions)}
 
-    # Group by session: track match count and best (lowest rank) row per session
-    session_matches: dict[str, dict] = {}
-    for session_id, source, role, msg_idx, rank in rows:
-        if session_id not in session_map:
-            continue
-        if session_id not in session_matches:
-            session_matches[session_id] = {
-                "count": 0,
-                "best_rank": rank,
-                "best_msg_idx": msg_idx,
-                "best_role": role,
-                "source": source,
-            }
-        entry = session_matches[session_id]
-        entry["count"] += 1
-        if rank < entry["best_rank"]:  # more negative = better BM25 score
-            entry["best_rank"] = rank
-            entry["best_msg_idx"] = msg_idx
-            entry["best_role"] = role
-
-    # Density score = match_count / total_messages; sort sessions descending
-    scored = []
-    for session_id, entry in session_matches.items():
-        session = session_map[session_id]
-        total = len(session["messages"])
-        density = entry["count"] / total if total else 0.0
-        scored.append((density, entry["best_rank"], session_id, entry))
-
-    scored.sort(key=lambda x: (-x[0], x[1]))  # density desc, then BM25 asc
+    best: dict[int, tuple] = {}  # position -> (rank, position, msg_idx, role); lower rank is better
+    for source, session_id, role, msg_idx, rank in rows:
+        at = position.get((source, session_id))
+        if at is not None:
+            found = (rank, at, msg_idx, role)
+            best[at] = min(found, best.get(at, found))
 
     hits: list[SearchHit] = []
-    for density, _rank, session_id, entry in scored[:max_results]:
-        session = session_map[session_id]
-        q, a = _build_qa_pair(session, entry["best_msg_idx"])
+    for _rank, at, msg_idx, role in sorted(best.values())[:max_results]:
+        session = index.load_session(sessions[at]["session_key"])
+        if session is None or msg_idx >= len(session["messages"]):
+            continue  # another process re-indexed this session between the two reads
+        q, a = _build_qa_pair(session, msg_idx)
         hits.append(SearchHit(
-            session_id    = session_id,
+            session_id    = session["session_id"],
             session_title = session["session_title"],
             session_date  = session["session_date"],
             source        = session["source"],
-            matched_role  = entry["best_role"],
+            matched_role  = role,
             question_text = q["text"][:1500] if q else None,
             question_ts   = q["ts"]          if q else None,
             answer_text   = a["text"][:1500] if a else None,
             answer_ts     = a["ts"]          if a else None,
-            density_score = density,
         ))
 
     return hits
@@ -190,25 +148,22 @@ def search_fuzzy(
     Returns [] silently if rapidfuzz is not installed.
     """
     try:
+        from rapidfuzz import process
         from rapidfuzz.fuzz import partial_ratio
     except ImportError:
         return []
 
     THRESHOLD = 65
-    scored: list[tuple[float, dict, int]] = []
-
-    for session in sessions:
-        for idx, msg in enumerate(session["messages"]):
-            score = partial_ratio(query, msg["text"])
-            if score >= THRESHOLD:
-                scored.append((score, session, idx))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
+    places = [(session, idx) for session in sessions for idx in range(len(session["messages"]))]
+    texts = [session["messages"][idx]["text"] for session, idx in places]
+    # Best score first; equal scores keep message order.
+    matches = process.extract(query, texts, scorer=partial_ratio, processor=None, score_cutoff=THRESHOLD, limit=None)
+    scored = [(score, *places[at]) for _text, score, at in matches]
 
     # One hit per session (highest-scoring message wins)
     seen: set[str] = set()
     hits: list[SearchHit] = []
-    for score, session, idx in scored:
+    for _score, session, idx in scored:
         sid = session["session_id"]
         if sid in seen:
             continue
@@ -224,7 +179,6 @@ def search_fuzzy(
             question_ts   = q["ts"]          if q else None,
             answer_text   = a["text"][:1500] if a else None,
             answer_ts     = a["ts"]          if a else None,
-            density_score = score / 100.0,
         ))
         if len(hits) >= max_results:
             break
@@ -235,24 +189,24 @@ def search_fuzzy(
 # Orchestrator
 
 def search_smart(
-    conn: sqlite3.Connection | None,
+    index,
     query: str,
-    sessions: list[dict],
-    session_map: dict,
     sources: list[str],
     max_results: int = 5,
+    project: str | None = None,
 ) -> list[SearchHit]:
     """
-    FTS5 -> density ranking -> answer-aware pairs -> fuzzy fallback.
+    Word search, then the slower fuzzy search if no word was found.
     """
-    if conn is not None:
-        try:
-            hits = search_fts(conn, query, session_map, sources, max_results)
-            if hits:
-                return hits
-        except sqlite3.OperationalError:
-            pass  # malformed query -> fall through to fuzzy
+    try:
+        hits = search_fts(index, query, sources, max_results, project)
+        if hits:
+            return hits
+    except sqlite3.OperationalError:
+        pass  # Python built without FTS5 -> fall through to fuzzy
 
+    sessions = index.load_sessions(sources, project)
+    sessions.sort(key=lambda s: sources.index(s["source"]))  # equal scores: source order, then newest
     return search_fuzzy(sessions, query, max_results)
 
 
@@ -286,16 +240,6 @@ def format_hits(hits: list[SearchHit], query: str) -> str:
             lines.append(hit.answer_text)
         elif hit.question_text is not None:
             lines.append("[ANSWER] (no response recorded)")
-
-        if hit.why or hit.matched_topics or hit.related_topics:
-            lines.append("")
-            lines.append("[GRAPH EVIDENCE]")
-            if hit.why:
-                lines.append(hit.why)
-            if hit.matched_topics:
-                lines.append("Matched topics: " + ", ".join(hit.matched_topics[:8]))
-            if hit.related_topics:
-                lines.append("Related topics: " + ", ".join(hit.related_topics[:8]))
 
         lines.append("")
 

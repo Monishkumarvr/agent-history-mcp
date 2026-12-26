@@ -62,11 +62,11 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 
 | Area | Tool | What it does |
 |------|------|--------------|
-| Search | `search_history` | Hybrid FTS5 + fuzzy + graph search across every agent; optional `project` filter. |
+| Search | `search_history` | Word search across every agent, best-matching message first; falls back to fuzzy matching when no word is found. Optional `project` filter. |
 | | `search_graph` | Relationship search over extracted commands, paths, APIs, errors and topics. |
 | | `list_sessions`, `get_session` | Browse sessions; `include_tools=true` interleaves commands, edits and errors. |
 | Context bridge | `handoff_brief` | Where the latest sessions in a repo stopped: goal, open todos, files touched, command outcomes, unresolved errors, dead ends, latest checkpoint, live git state. |
-| | `session_recall` | Exact text from one Claude or Codex session, including what context compaction summarized away: search it with `query`, or read message `[mN]` in full with `message=N`. |
+| | `session_recall` | Exact text from one Claude or Codex session, including what context compaction summarized away: search it with `query`, or read one item in full: message `[mN]` with `message=N`, tool output `[eN]` with `event=N`. |
 | | `save_checkpoint` | Save a note plus the brief for the next agent; `apply=true` also writes `.agent-context/HANDOFF.md`. |
 | | `list_agent_memory` | Which instruction and memory files each agent reads, and the rules some agents are missing (drift). |
 | | `suggest_rules` | Mines repeated corrections ("no, use pnpm"), stated preferences and rejected tool calls into rule candidates. |
@@ -128,7 +128,7 @@ The hook prints nothing when there is no other-agent history for the directory. 
 
 Compaction swaps a long conversation for a short summary. On real history it kept a median 12% of tokens in Claude Code and 23% in Codex, and Claude re-read thousands of files it had read before compacting. The transcript on disk still has everything, so two hooks and one tool bring it back:
 
-1. `hook pre-compact` builds a checkpoint from the transcript just before compaction (no model call; about 2 s and under 2k tokens on a 113 MB session). It holds the latest user messages, open todos, files touched, command outcomes, unresolved errors and dead ends.
+1. `hook pre-compact` builds a checkpoint from the transcript just before compaction (no model call; about 2 s on a 113 MB session). It holds only what native summaries tend to lose: open todos, commands that failed and were not fixed, and a pointer to `session_recall`. It is always under 2,000 characters.
 2. `hook session-start` sees `"source": "compact"` and puts that checkpoint back into context.
 3. The checkpoint tells the agent to call `session_recall` for anything it still needs word for word.
 
@@ -251,7 +251,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 - Cross-agent comparisons and skill outcome numbers are directional, not controlled experiments.
 - Session scorecards are rule-based heuristics, not a measure of final code quality.
 - The first index build over a large history can take a while. Later refreshes only parse changed units.
-- `session_recall` searches full message text but only the first 500 characters of each tool output, and it re-reads the transcript on every call.
+- `session_recall` searches messages, commands and full tool outputs, but not the file text an agent passed to a write or edit tool. It re-reads the transcript on every call.
 - Compaction checkpoints need the agent's hooks: Claude Code, or Codex 0.150 and later. Gemini CLI, Cursor and OpenCode are not covered.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the landscape research and planned work.
@@ -267,7 +267,7 @@ python benchmarks/benchmark_retrieval.py
 The benchmark compares:
 
 - full JSONL parsing
-- in-memory FTS index build and query
+- FTS query (the text index is stored in the database and updated with it)
 - cold graph index build
 - warm graph refresh with unchanged files
 - graph search query time
@@ -310,6 +310,7 @@ Interpretation:
 - The practical speed win is warm refresh: repeated MCP calls check unchanged files in about 20 ms instead of reparsing JSONL and rebuilding search state.
 - The retrieval win is candidate expansion: graph search can surface related sessions through extracted relationships even when exact keywords differ.
 - Graph-only hits are additional evidence-backed candidates, not guaranteed correct answers.
+- Later result (579 sessions, 160 searches with a known right answer): the right session was in the first five for 70.6% of searches with word search alone, and 60.0% with graph results mixed in. `search_history` therefore no longer uses the graph; `search_graph` still does.
 
 ## Development
 

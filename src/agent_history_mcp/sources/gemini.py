@@ -80,10 +80,7 @@ def _project_dir(chats_dir: Path) -> str:
 
 def parse_gemini_session_file(path: Path) -> dict | None:
     if path.suffix == ".json":
-        try:
-            records = [json.loads(path.read_text(encoding="utf-8", errors="replace"))]
-        except (OSError, ValueError):
-            return None
+        records = [json.loads(path.read_text(encoding="utf-8", errors="replace"))]
         records = [r for r in records if isinstance(r, dict)]
     else:
         records = read_jsonl(path)

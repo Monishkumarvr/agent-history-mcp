@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
@@ -50,8 +51,14 @@ def resolve_project(project: str | None) -> str:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = " ".join((text or "").split())
+    text = " ".join(redact(text or "").split())  # before cutting: half a secret no longer matches the patterns
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _first_error_line(text: str) -> str:
+    """First line that says something: Claude Code puts a bare "Exit code N" above the real error."""
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return next((line for line in lines if not re.fullmatch(r"Exit code \d+", line.strip())), lines[0] if lines else "")
 
 
 def _is_prompt_text(text: str) -> bool:
@@ -91,7 +98,7 @@ def digest_session(row, events: list[Event]) -> SessionDigest:
     for event in shell_results:
         last_by_sig[event.cmd_sig or event.command] = event
     digest.unresolved = [
-        (ev.command, ev.text.strip().splitlines()[0] if ev.text.strip() else "")
+        (ev.command, _first_error_line(ev.text))
         for ev in sorted(last_by_sig.values(), key=lambda e: -e.idx)
         if ev.is_error
     ]
