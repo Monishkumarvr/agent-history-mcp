@@ -51,7 +51,7 @@ def resolve_project(project: str | None) -> str:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = " ".join((text or "").split())
+    text = " ".join(redact(text or "").split())  # before cutting: half a secret no longer matches the patterns
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 

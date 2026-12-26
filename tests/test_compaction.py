@@ -130,6 +130,11 @@ class CompactionTests(unittest.TestCase):
         self.assertLess(len(text), 2000)
         self.assertEqual(text.count("make deploy"), 1)
 
+    def test_a_secret_cut_in_half_by_clipping_is_still_hidden(self):
+        steps = [("user", "deploy"), ("todo", [("a" * 100 + " ghp_" + "Ab3d" * 9, "pending")])]
+        path = write_claude_session(self.root, "sess-key", self.project, steps)
+        self.assertNotIn("ghp_", compaction.build_checkpoint(compaction.load_session(path, "claude"), "sess-key", "claude"))
+
 
 if __name__ == "__main__":
     unittest.main()

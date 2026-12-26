@@ -62,7 +62,7 @@ def _session_start_hook(args: argparse.Namespace) -> int:
             _emit_context(checkpoint)
         return 0
     cwd = payload.get("cwd") or args.project
-    server._refresh_history_index()
+    server._refresh_history_index(wait=False)  # never hold up a new session for another process
     root = handoff.resolve_project(cwd)
     index = server._get_graph_index()
     if not index.session_rows(None, root, limit=1) and not handoff.latest_checkpoint(root):

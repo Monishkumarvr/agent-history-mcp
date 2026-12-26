@@ -1,6 +1,8 @@
 """search_history: which sessions it finds, and that it answers while changed files are added by another process."""
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -133,6 +135,17 @@ class SearchFreshnessTests(unittest.TestCase):
         self.assertEqual((stats.sessions_indexed, stats.diagnostics), (0, ["another process is refreshing the index"]))
         writer.rollback()
         self.assertEqual(self.index.refresh(adapters=self.adapters).sessions_indexed, 1)
+
+    def test_session_start_hook_does_not_wait_for_another_process(self):
+        writer = sqlite3.connect(self.db)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        _append_jsonl(self.first, _codex_msg("user", "one more line"))
+        env = {**os.environ, "AGENT_HISTORY_GRAPH_DB": str(self.db), "CODEX_PATH": str(self.codex),
+               "AGENT_HISTORY_HOME": str(self.codex.parent / "home"), "AGENT_HISTORY_SOURCES": "codex",
+               "PYTHONPATH": str(Path(server.__file__).resolve().parents[1])}
+        subprocess.run([sys.executable, "-m", "agent_history_mcp", "hook", "session-start"], env=env, check=True,
+                       input=json.dumps({"source": "startup", "cwd": str(self.codex)}), text=True, timeout=30)
 
     def test_search_answers_at_once_and_the_new_text_arrives_from_the_background(self):
         env = {"AGENT_HISTORY_GRAPH_DB": str(self.db), "CODEX_PATH": str(self.codex), "AGENT_HISTORY_SOURCES": "codex",
