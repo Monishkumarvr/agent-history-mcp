@@ -104,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("refresh", help="refresh (or rebuild) the derived index")
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--no-wait", action="store_true", help="exit at once if another process is already refreshing")
 
     p = sub.add_parser("search", help="search past sessions")
     p.add_argument("query")
@@ -225,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         server.run()
         return 0
     if command == "refresh":
-        out = server.refresh_history_index(rebuild=args.rebuild)
+        out = server.redact(server._refresh_report(args.rebuild, wait=not args.no_wait))
     elif command == "search":
         out = server.search_history(args.query, _sources(args.sources), args.max_results, args.project)
     elif command == "sessions":

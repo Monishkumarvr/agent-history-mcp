@@ -116,8 +116,10 @@ def _feed_records(builder: SessionBuilder, objects: list[dict], sidechain: bool)
     return usage_by_id
 
 
-def parse_claude_session_file(session_file: Path, include_subagents: bool = True) -> dict | None:
-    builder = SessionBuilder("claude", session_file.stem, str(session_file))
+def parse_claude_session_file(
+    session_file: Path, include_subagents: bool = True, full_output: bool = False
+) -> dict | None:
+    builder = SessionBuilder("claude", session_file.stem, str(session_file), full_output)
     builder.title = session_file.stem[:20]
     usage = _feed_records(builder, read_jsonl(session_file), sidechain=False)
 
@@ -160,7 +162,10 @@ def parse_claude_sessions(claude_path: Path) -> list[dict]:
     """
     sessions = []
     for session_file in iter_claude_session_files(claude_path):
-        session = parse_claude_session_file(session_file)
+        try:
+            session = parse_claude_session_file(session_file)
+        except OSError:
+            continue
         if session:
             sessions.append(session)
     return sessions

@@ -54,10 +54,10 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         context = json.loads(self._hook("session-start", {"session_id": "sess-abc123", "source": "compact"}))
         text = context["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("Keep the public API stable", text)
         self.assertIn("Update changelog", text)
-        self.assertIn("refund.py", text)
-        self.assertIn("1 earlier compaction", text)
+        self.assertIn("KeyError: 'currency'", text)
+        self.assertNotIn("Fix refund currency", text)  # finished todo
+        self.assertNotIn("Keep the public API stable", text)  # the native summary keeps user messages
         self.assertIn('session_recall(session_id="sess-abc123"', text)
 
     def test_hooks_stay_silent_without_a_checkpoint(self):
@@ -77,6 +77,40 @@ class CompactionTests(unittest.TestCase):
         self.assertIn("between 0 and", compaction.recall(session, message=99))
         self.assertIsNone(compaction.find_transcript("../*", "claude", self.root / ".claude"))
 
+    def test_recall_skips_its_own_calls(self):
+        call = {"type": "tool_use", "id": "r1", "name": "mcp__agent-history__session_recall",
+                "input": {"session_id": "sess-abc123", "query": "KeyError currency refund"}}
+        _append(self.transcript, {"type": "assistant", "timestamp": "2026-05-07T10:31:00.000Z",
+                                  "message": {"role": "assistant", "content": [call]}})
+        _append(self.transcript, {"type": "user", "timestamp": "2026-05-07T10:31:01.000Z", "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1",
+                                         "content": "2 match(es) for KeyError currency refund"}]}})
+        hits = compaction.recall(compaction.load_session(self.transcript, "claude", full_output=True),
+                                 "KeyError currency refund")
+        self.assertNotIn("session_recall", hits)
+        self.assertIn("test_refund - KeyError: 'currency'", hits)
+
+    def test_recall_reaches_the_end_of_a_long_output(self):
+        secret = "ghp_" + "a1B2" * 9
+        log = "disk line\n" * 3000 + f"token {secret}\nOSError: quota exceeded on volume seven\n" + "tail\n" * 50
+        for source, write in (("claude", write_claude_session), ("codex", write_codex_session)):
+            path = write(self.root, "sess-long", self.project, [
+                ("user", "run it"), ("bash", "make build", log, 1),
+                ("bash", "cat notes", "quota " + "x" * 5000 + " volume", 0)])
+            session = compaction.load_session(path, source, full_output=True)
+            hits = compaction.recall(session, "quota volume seven", max_hits=1)
+            self.assertIn("quota exceeded on volume seven", hits, source)
+            self.assertNotIn(secret, hits)
+            ref = int(hits.split("[e")[-1].split("]")[0])
+            first = compaction.recall(session, event=ref)
+            self.assertIn("continue with offset=20000", first)
+            rest = compaction.recall(session, event=ref, offset=20000)
+            self.assertIn("quota exceeded on volume seven", rest)
+            self.assertNotIn(secret, rest)
+            clipped = compaction.load_session(path, source)  # the hook and the index keep the short form
+            self.assertLessEqual(max(len(e.text) for e in clipped["events"]), 500)
+        self.assertIn("No event", compaction.recall(session, event=999))
+
     def test_codex_session_checkpoint(self):
         uuid = "019a0000-aaaa-bbbb-cccc-000000000001"
         write_codex_session(self.root, f"rollout-2026-05-08T09-00-00-{uuid}", self.project,
@@ -85,7 +119,16 @@ class CompactionTests(unittest.TestCase):
         self.assertIsNotNone(path)
         with mock.patch.dict(os.environ, {"AGENT_HISTORY_HOME": self.env["AGENT_HISTORY_HOME"]}):
             compaction.write_checkpoint(path, uuid, "codex", "auto")
-            self.assertIn("Port the exporter to parquet", compaction.read_checkpoint("codex", uuid))
+            self.assertIn(f'session_recall(session_id="{uuid}", source="codex"', compaction.read_checkpoint("codex", uuid))
+
+    def test_checkpoint_stays_small_and_lists_a_repeated_failure_once(self):
+        steps = [("user", LONG_ASK), ("todo", [("todo " * 80, "pending")] * 20)]
+        steps += [("bash", f"tool{i} " + "x" * 500, "boom " * 200, 1) for i in range(20)]
+        steps += [("bash", "make deploy", "denied", 1)] * 3
+        path = write_claude_session(self.root, "sess-big", self.project, steps)
+        text = compaction.build_checkpoint(compaction.load_session(path, "claude"), "sess-big", "claude", "auto")
+        self.assertLess(len(text), 2000)
+        self.assertEqual(text.count("make deploy"), 1)
 
 
 if __name__ == "__main__":

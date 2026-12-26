@@ -33,6 +33,9 @@ COOCCUR_TERMS = 12           # strongest terms per Q&A pair linked to each other
 RELATED_MAX_DF_SHARE = 0.02  # terms in more than 2% of sessions don't link sessions...
 RELATED_MIN_DF_CAP = 25      # ...unless the corpus is small enough that 2% is under 25
 
+WRITE_WAIT_SECONDS = 120     # how long to wait for another process that is refreshing the index
+_FTS_SLOT = 1 << 20          # message rowids in msg_fts are fts_state.id * _FTS_SLOT + msg_idx
+
 
 @dataclass(frozen=True)
 class GraphTerm:
@@ -260,10 +263,22 @@ class HistoryGraphIndex:
     def __init__(self, db_path: Path | str | None = None):
         self.db_path = Path(db_path or os.environ.get("AGENT_HISTORY_GRAPH_DB") or DEFAULT_DB_PATH).expanduser()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=WRITE_WAIT_SECONDS)
         self.conn.row_factory = sqlite3.Row
+        self._use_wal()
         self.conn.execute("PRAGMA foreign_keys = ON")
         self._init_schema()
+
+    def _use_wal(self) -> None:
+        """WAL lets searches read the last finished index while another process refreshes it."""
+        if self.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            return
+        self.conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            self.conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass  # another process has the file open; the next start tries again
+        self.conn.execute(f"PRAGMA busy_timeout = {WRITE_WAIT_SECONDS * 1000}")
 
     def _init_schema(self) -> None:
         self.conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -404,8 +419,21 @@ class HistoryGraphIndex:
             CREATE INDEX IF NOT EXISTS idx_session_terms_term ON session_terms(term_key);
             CREATE INDEX IF NOT EXISTS idx_edges_relation_src ON edges(relation, src_key);
             CREATE INDEX IF NOT EXISTS idx_edges_relation_dst ON edges(relation, dst_key);
+
+            CREATE TABLE IF NOT EXISTS fts_state (
+                id INTEGER PRIMARY KEY,
+                session_key TEXT NOT NULL UNIQUE,
+                token TEXT NOT NULL
+            );
             """
         )
+        try:
+            self.conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts5("
+                "text, session_id UNINDEXED, source UNINDEXED, role UNINDEXED, msg_idx UNINDEXED)"
+            )
+        except sqlite3.OperationalError:
+            pass  # Python built without FTS5: keyword search falls back to fuzzy matching
         self.conn.commit()
 
     def close(self) -> None:
@@ -440,8 +468,32 @@ class HistoryGraphIndex:
         """Per-API-call token usage, in time order."""
         return self.conn.execute("SELECT * FROM api_calls WHERE session_key = ? ORDER BY idx", (session_key,)).fetchall()
 
+    def searchable(self) -> bool:
+        """True once a refresh has filled the text index, so a search can answer without refreshing first."""
+        return self.conn.execute("SELECT 1 FROM fts_state LIMIT 1").fetchone() is not None
+
+    def last_indexed_at(self) -> float:
+        return self.conn.execute("SELECT MAX(updated_at) FROM files").fetchone()[0] or 0.0
+
+    def load_session(self, session_key: str) -> dict | None:
+        """One session with its messages."""
+        row = self.conn.execute("SELECT * FROM sessions WHERE session_key = ?", (session_key,)).fetchone()
+        if row is None:
+            return None
+        head = {
+            "session_id": row["session_id"], "session_title": row["title"],
+            "session_date": row["session_date"], "source": row["source"],
+        }
+        messages = [
+            {"role": m["role"], "text": m["text"], "ts": m["ts"] or "", **head}
+            for m in self.conn.execute(
+                "SELECT role, text, ts FROM messages WHERE session_key = ? ORDER BY msg_idx", (session_key,)
+            )
+        ]
+        return {**head, "session_key": session_key, "project": row["project"], "messages": messages}
+
     def load_sessions(self, sources: list[str] | None = None, project: str | None = None) -> list[dict]:
-        """Rebuild session/message dicts from the index for keyword search (no JSONL re-parse)."""
+        """Rebuild session/message dicts from the index for fuzzy search (no JSONL re-parse)."""
         rows = self.session_rows(sources, project, order="session_date DESC, ended_at DESC")
         sessions: dict[str, dict] = {}
         for row in rows:
@@ -484,10 +536,12 @@ class HistoryGraphIndex:
         codex_path: Path | None = None,
         claude_path: Path | None = None,
         adapters: list[SourceAdapter] | None = None,
+        wait: bool = True,
     ) -> RefreshStats:
         """
         Incrementally sync the index with every adapter's units. Passing
         codex_path/claude_path keeps the original two-source API.
+        wait=False gives up at once when another process is already refreshing.
         """
         stats = RefreshStats()
         if adapters is None:
@@ -497,6 +551,54 @@ class HistoryGraphIndex:
             if claude_path:
                 adapters.append(ClaudeAdapter(claude_path))
 
+        discovered, scanned_sources = self._discover(adapters, stats)
+        if not self._count_pending(discovered, scanned_sources):
+            stats.files_unchanged = len(discovered)
+            return stats
+
+        # One writer at a time. Take the lock before deciding what to do: whoever held it may have
+        # just indexed the same files, and parsing them again is the expensive part.
+        try:
+            if not wait:
+                self.conn.execute("PRAGMA busy_timeout = 0")
+            self.conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if wait or "locked" not in str(exc):
+                raise
+            stats.diagnostics.append("another process is refreshing the index")
+            return stats
+        finally:
+            self.conn.execute(f"PRAGMA busy_timeout = {WRITE_WAIT_SECONDS * 1000}")
+        try:
+            self._apply_changes(discovered, self._known_files(), scanned_sources, stats)
+            self._sync_fts()
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return stats
+
+    def pending_changes(self, adapters: list[SourceAdapter]) -> int:
+        """How many history files changed since they were last indexed (reads metadata only, no parsing)."""
+        return self._count_pending(*self._discover(adapters, RefreshStats()))
+
+    def _known_files(self) -> dict[str, sqlite3.Row]:
+        rows = self.conn.execute("SELECT path, source, session_key, change_token FROM files").fetchall()
+        return {row["path"]: row for row in rows}
+
+    def _count_pending(self, discovered: dict[str, tuple[SourceAdapter, object]], scanned_sources: set[str]) -> int:
+        known = self._known_files()
+        changed = sum(
+            path not in known or known[path]["change_token"] != unit.change_token
+            for path, (_adapter, unit) in discovered.items()
+        )
+        removed = sum(path not in discovered and row["source"] in scanned_sources for path, row in known.items())
+        return changed + removed or sum(map(len, self._stale_fts()))
+
+    @staticmethod
+    def _discover(
+        adapters: list[SourceAdapter], stats: RefreshStats
+    ) -> tuple[dict[str, tuple[SourceAdapter, object]], set[str]]:
         discovered: dict[str, tuple[SourceAdapter, object]] = {}
         scanned_sources: set[str] = set()
         for adapter in adapters:
@@ -511,12 +613,15 @@ class HistoryGraphIndex:
             for unit in units:
                 discovered[unit.key] = (adapter, unit)
         stats.files_seen = len(discovered)
+        return discovered, scanned_sources
 
-        known_paths = {
-            row["path"]: row
-            for row in self.conn.execute("SELECT path, source, session_key, change_token FROM files").fetchall()
-        }
-
+    def _apply_changes(
+        self,
+        discovered: dict[str, tuple[SourceAdapter, object]],
+        known_paths: dict[str, sqlite3.Row],
+        scanned_sources: set[str],
+        stats: RefreshStats,
+    ) -> None:
         for path, row in known_paths.items():
             # Only drop units of sources that were scanned; a missing source is not a deletion.
             if path not in discovered and row["source"] in scanned_sources:
@@ -531,15 +636,20 @@ class HistoryGraphIndex:
                 stats.files_unchanged += 1
                 continue
 
-            if known and known["session_key"]:
-                self._delete_session(known["session_key"])
-
+            # Read first, replace after: a failed read keeps the copy that is already indexed.
+            old_key = known["session_key"] if known else None
+            session, failed = None, False
             try:
                 session = adapter.parse(unit)
+            except OSError as exc:  # locked or briefly unreadable: leave the token alone so the next refresh retries
+                stats.diagnostics.append(f"{adapter.name}: could not read {path_key} ({type(exc).__name__}), will retry")
+                continue
             except Exception as exc:
                 stats.diagnostics.append(f"{adapter.name}: could not parse {path_key} ({type(exc).__name__})")
-                session = None
-            session_key = None
+                failed = True
+            session_key = old_key if failed else None
+            if old_key and not failed:
+                self._delete_session(old_key)
             if session:
                 session_key = self._index_session(session, path_key)
                 stats.sessions_indexed += 1
@@ -560,8 +670,55 @@ class HistoryGraphIndex:
         if stats.files_added or stats.files_changed or stats.files_removed:
             self._rebuild_related_sessions()
 
-        self.conn.commit()
-        return stats
+    # The text index follows files.change_token, so it also catches up on sessions written by
+    # an older version of this package that does not know about msg_fts.
+    _FTS_WANTED = """
+        SELECT session_key, MIN(change_token) || '|' || MAX(change_token) AS token
+        FROM files WHERE session_key IS NOT NULL GROUP BY session_key
+    """
+
+    def _stale_fts(self) -> tuple:
+        """(sessions whose text must be indexed again, ids of sessions that are gone), or () when current."""
+        try:
+            self.conn.execute("SELECT rowid FROM msg_fts LIMIT 1")
+        except sqlite3.OperationalError:
+            return ()  # no FTS5 in this Python build
+        changed = [
+            (r["session_key"], r["token"]) for r in self.conn.execute(
+                f"SELECT w.session_key, w.token FROM ({self._FTS_WANTED}) w "
+                "LEFT JOIN fts_state s ON s.session_key = w.session_key WHERE s.token IS NOT w.token"
+            )
+        ]
+        gone = [
+            r["id"] for r in self.conn.execute(
+                "SELECT id FROM fts_state WHERE session_key NOT IN "
+                "(SELECT session_key FROM files WHERE session_key IS NOT NULL)"
+            )
+        ]
+        return (changed, gone) if changed or gone else ()
+
+    def _sync_fts(self) -> None:
+        changed, gone = self._stale_fts() or ((), ())
+        for state_id in gone:
+            self._clear_fts(state_id)
+            self.conn.execute("DELETE FROM fts_state WHERE id = ?", (state_id,))
+        for session_key, token in changed:
+            self.conn.execute(
+                "INSERT INTO fts_state(session_key, token) VALUES (?, ?) "
+                "ON CONFLICT(session_key) DO UPDATE SET token = excluded.token", (session_key, token),
+            )
+            state_id = self.conn.execute("SELECT id FROM fts_state WHERE session_key = ?", (session_key,)).fetchone()[0]
+            self._clear_fts(state_id)
+            self.conn.execute(
+                "INSERT INTO msg_fts(rowid, text, session_id, source, role, msg_idx) "
+                "SELECT ? + m.msg_idx, m.text, s.session_id, s.source, m.role, m.msg_idx "
+                "FROM messages m JOIN sessions s ON s.session_key = m.session_key WHERE m.session_key = ?",
+                (state_id * _FTS_SLOT, session_key),
+            )
+
+    def _clear_fts(self, state_id: int) -> None:
+        first = state_id * _FTS_SLOT
+        self.conn.execute("DELETE FROM msg_fts WHERE rowid BETWEEN ? AND ?", (first, first + _FTS_SLOT - 1))
 
     def _insert_nodes(self, nodes: dict[str, tuple[str, str]]) -> None:
         """nodes maps node_key -> (kind, value); an existing node keeps its first value."""
@@ -591,7 +748,10 @@ class HistoryGraphIndex:
         keys = [session_key, *message_keys]
         if keys:
             placeholders = ",".join("?" for _ in keys)
-            self.conn.execute(f"DELETE FROM edges WHERE src_key IN ({placeholders}) OR dst_key IN ({placeholders})", keys * 2)
+            # Edges that end at a message start in the same session, so only related_to needs a dst_key
+            # lookup. "src_key IN (..) OR dst_key IN (..)" has no usable index and scans every edge.
+            self.conn.execute(f"DELETE FROM edges WHERE src_key IN ({placeholders})", keys)
+            self.conn.execute("DELETE FROM edges WHERE relation = 'related_to' AND dst_key = ?", (session_key,))
             self.conn.execute(f"DELETE FROM message_terms WHERE message_key IN ({placeholders})", keys)
         self.conn.execute("DELETE FROM session_terms WHERE session_key = ?", (session_key,))
         self.conn.execute("DELETE FROM events WHERE session_key = ?", (session_key,))
@@ -871,9 +1031,10 @@ class HistoryGraphIndex:
         else:
             best_idx = 0
 
+        # Roles first, text only for the two messages shown: reading every message of a long session is slow.
         messages = self.conn.execute(
             """
-            SELECT msg_idx, role, text, ts
+            SELECT msg_idx, role, ts
             FROM messages
             WHERE session_key = ?
             ORDER BY msg_idx
@@ -895,10 +1056,16 @@ class HistoryGraphIndex:
                 None,
             )
 
+        def text(row: sqlite3.Row) -> str | None:
+            found = self.conn.execute(
+                "SELECT text FROM messages WHERE session_key = ? AND msg_idx = ?", (session_key, row["msg_idx"])
+            ).fetchone()
+            return found[0][:1500] if found else None
+
         return {
-            "question_text": question["text"][:1500] if question else None,
+            "question_text": text(question) if question else None,
             "question_ts": question["ts"] if question else None,
-            "answer_text": answer["text"][:1500] if answer else None,
+            "answer_text": text(answer) if answer else None,
             "answer_ts": answer["ts"] if answer else None,
         }
 

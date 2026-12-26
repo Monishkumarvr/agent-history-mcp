@@ -4,8 +4,11 @@ Claude Code, Codex CLI, Gemini CLI, OpenCode, and Cursor.
 """
 
 import functools
+import logging
 import os
-import sqlite3
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 try:  # MCP Python SDK 2.x renamed FastMCP to MCPServer; keep 1.x working too.
@@ -16,18 +19,20 @@ from mcp.types import ToolAnnotations
 
 from . import analysis, analytics, compaction, handoff, memory_sync, skill_store, skills
 from .model import agent_home
-from .graph import DEFAULT_DB_PATH, GraphHit, HistoryGraphIndex, format_graph_hits
+from .graph import DEFAULT_DB_PATH, HistoryGraphIndex, format_graph_hits
 from .redact import redact
-from .search import SearchHit, build_fts_index, format_hits, format_session, search_smart
+from .search import format_hits, format_session, search_smart
 from .skills import format_skill_candidates, suggest_skill_candidates
 from .sources import SOURCE_NAMES, SourceAdapter, default_adapters, resolve_sources
+
+log = logging.getLogger(__name__)  # the MCP library sends this to stderr, where clients keep server logs
 
 SOURCES_HELP = f"sources: 'all' or any of {', '.join(SOURCE_NAMES)}"
 
 
-# Index and caches (lazy)
+# Index (lazy)
 
-_cache: dict | None = None
+_refresher: subprocess.Popen | None = None
 _graph_index: HistoryGraphIndex | None = None
 _adapters: list[SourceAdapter] | None = None
 
@@ -46,101 +51,41 @@ def _get_graph_index() -> HistoryGraphIndex:
     return _graph_index
 
 
-def _refresh_history_index() -> dict:
-    """
-    Refresh the persistent graph index from changed history units.
-    If anything changed, invalidate the in-memory FTS cache so keyword search
-    sees new chats on the next load.
-    """
-    global _cache
-    stats = _get_graph_index().refresh(adapters=_get_adapters())
-    if stats.files_added or stats.files_changed or stats.files_removed:
-        _cache = None
+def _refresh_history_index(wait: bool = True) -> dict:
+    """Bring the persistent index up to date with changed history units, and wait for it."""
+    started = time.perf_counter()
+    stats = _get_graph_index().refresh(adapters=_get_adapters(), wait=wait)
+    log.info("index refresh: %.2f s, %d session(s) re-read", time.perf_counter() - started, stats.sessions_indexed)
     return {**stats.as_dict(), "per_source": stats.per_source, "diagnostics": stats.diagnostics}
 
 
-def _load_all(sources: list[str]) -> tuple[list[dict], sqlite3.Connection | None, dict]:
+def _refresh_in_background() -> str:
     """
-    Load sessions from the graph index and build the FTS index on first call.
-    Returns (filtered_sessions, fts_conn, session_map).
+    Let a search answer from the last finished index instead of waiting for a refresh.
+
+    The calling agent's own transcript has always just changed, so waiting meant re-reading a large
+    file on every search. A separate process does it, not a thread: parsing would hold Python's
+    global lock and slow the search down. Returns a note for the caller, or "" if nothing is pending.
     """
-    global _cache
-    if _cache is None:
-        all_sessions = _get_graph_index().load_sessions()
-        by_source: dict[str, list[dict]] = {}
-        for session in all_sessions:
-            by_source.setdefault(session["source"], []).append(session)
-        _cache = {
-            "by_source": by_source,
-            "conn": build_fts_index(all_sessions),
-            "session_map": {s["session_id"]: s for s in all_sessions},
-        }
-
-    sessions: list[dict] = []
-    for src in sources:
-        sessions.extend(_cache["by_source"].get(src, []))
-    return sessions, _cache["conn"], _cache["session_map"]
-
-
-def _project_keys(sources: list[str], project: str | None) -> set[tuple[str, str]] | None:
-    if not project:
-        return None
-    rows = _get_graph_index().session_rows(sources, handoff.resolve_project(project))
-    return {(row["source"], row["session_id"]) for row in rows}
-
-
-def _graph_to_search_hit(hit: GraphHit) -> SearchHit:
-    return SearchHit(
-        session_id=hit.session_id,
-        session_title=hit.session_title,
-        session_date=hit.session_date,
-        source=hit.source,
-        matched_role="graph",
-        question_text=hit.question_text,
-        question_ts=hit.question_ts,
-        answer_text=hit.answer_text,
-        answer_ts=hit.answer_ts,
-        density_score=0.0,
-        graph_score=hit.score,
-        matched_topics=hit.matched_topics,
-        related_topics=hit.related_topics,
-        why=hit.why,
+    global _refresher
+    index = _get_graph_index()
+    if not index.searchable():
+        _refresh_history_index()  # first run: there is nothing to answer from yet
+        return ""
+    pending = index.pending_changes(_get_adapters())
+    if not pending:
+        return ""
+    if _refresher is None or _refresher.poll() is not None:
+        _refresher = subprocess.Popen(
+            [sys.executable, "-m", "agent_history_mcp", "refresh", "--no-wait"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    minutes = max(0, time.time() - index.last_indexed_at()) / 60
+    return (
+        f"\n(Index last updated {minutes:.0f} min ago. {pending} changed history file(s) are being added now, so the "
+        "newest messages may be missing. For the current session use session_recall.)"
     )
-
-
-def _merge_keyword_and_graph_hits(
-    keyword_hits: list[SearchHit],
-    graph_hits: list[GraphHit],
-    max_results: int,
-) -> list[SearchHit]:
-    graph_by_key = {(h.source, h.session_id): h for h in graph_hits}
-    scored: dict[tuple[str, str], tuple[float, SearchHit]] = {}
-
-    keyword_count = max(1, len(keyword_hits))
-    for idx, hit in enumerate(keyword_hits):
-        key = (hit.source, hit.session_id)
-        score = (keyword_count - idx) * 10.0 + hit.density_score
-        graph_hit = graph_by_key.get(key)
-        if graph_hit:
-            hit.graph_score = graph_hit.score
-            hit.matched_topics = graph_hit.matched_topics
-            hit.related_topics = graph_hit.related_topics
-            hit.why = graph_hit.why
-            score += min(graph_hit.score, 25.0)
-        scored[key] = (score, hit)
-
-    max_graph_score = max((h.score for h in graph_hits), default=1.0)
-    for graph_hit in graph_hits:
-        key = (graph_hit.source, graph_hit.session_id)
-        if key in scored:
-            continue
-        normalized = (graph_hit.score / max_graph_score) * 20.0
-        scored[key] = (normalized, _graph_to_search_hit(graph_hit))
-
-    return [
-        hit
-        for _score, hit in sorted(scored.values(), key=lambda item: item[0], reverse=True)[:max_results]
-    ]
 
 
 def _redacted(fn):
@@ -178,6 +123,7 @@ def search_history(
     Search past AI coding agent conversations for a keyword or topic.
 
     Returns matching message excerpts with surrounding context.
+    query: plain words. A session need not contain all of them; rare words count most.
     sources: "all" or any of claude, codex, gemini, opencode, cursor.
     project: optional repository path to limit results to sessions run there.
     Prefer this over get_session to avoid token bloat.
@@ -188,20 +134,17 @@ def search_history(
     if not valid:
         return f"Invalid sources. Use {SOURCES_HELP}."
 
-    _refresh_history_index()
-    sessions, conn, session_map = _load_all(valid)
-    if not sessions:
+    marks = [time.perf_counter()]
+    note = _refresh_in_background()
+    index = _get_graph_index()
+    if not index.session_rows(valid, limit=1):
         return "No sessions found. Check the history paths (CLAUDE_PATH, CODEX_PATH, GEMINI_PATH, OPENCODE_DB, CURSOR_PATH)."
 
-    allowed = _project_keys(valid, project)
-    fetch = max_results * (6 if allowed is not None else 2)
-    keyword_hits = search_smart(conn, query, sessions, session_map, valid, fetch)
-    graph_hits = _get_graph_index().search(query, valid, fetch)
-    if allowed is not None:
-        keyword_hits = [h for h in keyword_hits if (h.source, h.session_id) in allowed]
-        graph_hits = [h for h in graph_hits if (h.source, h.session_id) in allowed]
-    hits = _merge_keyword_and_graph_hits(keyword_hits, graph_hits, max_results)
-    return format_hits(hits, query)
+    marks.append(time.perf_counter())
+    hits = search_smart(index, query, valid, max_results, project)
+    marks.append(time.perf_counter())
+    log.info("search_history: index check %.2f s, search %.2f s", marks[1] - marks[0], marks[2] - marks[1])
+    return format_hits(hits, query) + note
 
 
 @mcp.tool()
@@ -295,9 +238,8 @@ def get_session(
 
     if include_tools:
         return format_session(dict(row), max_messages=max_messages, events=index.events_for(row["session_key"]))
-    sessions, _conn, _session_map = _load_all([source])
-    session = next((s for s in sessions if s["session_id"] == row["session_id"]), None)
-    if not session:
+    session = index.load_session(row["session_key"])
+    if not session or not session["messages"]:
         return f"Session '{session_id}' has no messages in {source} history."
     return format_session(session, max_messages=max_messages)
 
@@ -306,12 +248,16 @@ def get_session(
 @_redacted
 def refresh_history_index(rebuild: bool = False) -> str:
     """
-    Manually refresh the persistent graph index and in-memory keyword cache.
+    Manually refresh the persistent index and wait until it is up to date.
 
     rebuild=true deletes and recreates the derived graph database. It never
     modifies any agent's history files.
     """
-    global _cache, _graph_index
+    return _refresh_report(rebuild)
+
+
+def _refresh_report(rebuild: bool = False, wait: bool = True) -> str:
+    global _graph_index
     if rebuild:
         if _graph_index is not None:
             db_path = _graph_index.db_path
@@ -319,11 +265,10 @@ def refresh_history_index(rebuild: bool = False) -> str:
             _graph_index = None
         else:
             db_path = Path(os.environ.get("AGENT_HISTORY_GRAPH_DB") or DEFAULT_DB_PATH).expanduser()
-        if db_path.exists():
-            db_path.unlink()
-        _cache = None
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
 
-    stats = _refresh_history_index()
+    stats = _refresh_history_index(wait)
     db_path = _get_graph_index().db_path
     counts = _get_graph_index().conn.execute(
         "SELECT source, COUNT(*) AS n FROM sessions GROUP BY source ORDER BY source"
@@ -492,6 +437,8 @@ def session_recall(
     source: str = "claude",
     message: int | None = None,
     max_hits: int = 5,
+    event: int | None = None,
+    offset: int = 0,
 ) -> str:
     """
     Get back exact text from one session, including what context compaction summarized away.
@@ -500,6 +447,8 @@ def session_recall(
     query: words to find, e.g. an error string, file name or decision.
     source: claude | codex
     message: read message [mN] in full instead of searching.
+    event: read tool call or tool output [eN] in full instead of searching.
+    offset: with message or event, start at this character (long items come in parts).
 
     Reads the transcript on disk directly, so it sees the current, still-running session.
     """
@@ -510,10 +459,13 @@ def session_recall(
     if path is None:
         return f"No {source} transcript found for session '{session_id}'."
     # ponytail: re-parses the transcript on every call; cache by (path, mtime) if large sessions feel slow.
-    session = compaction.load_session(path, source)
+    try:
+        session = compaction.load_session(path, source, full_output=True)
+    except OSError as exc:
+        return f"Could not read the transcript right now ({type(exc).__name__}). Try again."
     if not session:
         return f"Session '{session_id}' has no messages."
-    return compaction.recall(session, query, message, max_hits)
+    return compaction.recall(session, query, message, max_hits, event, offset)
 
 
 @mcp.tool()

@@ -26,7 +26,7 @@ if str(SRC) not in sys.path:
 from agent_history_mcp.analysis import analyze_sessions, load_sessions  # noqa: E402
 from agent_history_mcp.graph import HistoryGraphIndex  # noqa: E402
 from agent_history_mcp.parsers import parse_claude_sessions, parse_codex_sessions  # noqa: E402
-from agent_history_mcp.search import build_fts_index, search_smart  # noqa: E402
+from agent_history_mcp.search import search_smart  # noqa: E402
 from agent_history_mcp.skills import suggest_skill_candidates  # noqa: E402
 
 
@@ -97,11 +97,6 @@ def run_benchmark(args: argparse.Namespace) -> str:
 
         messages = sum(len(session["messages"]) for session in sessions)
         chars = sum(len(msg["text"]) for session in sessions for msg in session["messages"])
-        session_map = {session["session_id"]: session for session in sessions}
-
-        fts_build_start = _now()
-        conn = build_fts_index(sessions)
-        fts_build_ms = _ms(_now() - fts_build_start)
 
         index = HistoryGraphIndex(db_path)
         try:
@@ -122,7 +117,7 @@ def run_benchmark(args: argparse.Namespace) -> str:
 
                 for _ in range(args.repeat):
                     fts_start = _now()
-                    fts_hits = search_smart(conn, query, sessions, session_map, ["codex", "claude"], args.max_results)
+                    fts_hits = search_smart(index, query, ["codex", "claude"], args.max_results)
                     fts_times.append(_ms(_now() - fts_start))
 
                     graph_start = _now()
@@ -140,17 +135,6 @@ def run_benchmark(args: argparse.Namespace) -> str:
                     graph_only_hits=len(graph_ids - fts_ids),
                 ))
 
-            cold_rebuild_times = []
-            for query in queries[: args.cold_queries]:
-                start = _now()
-                cold_sessions = _load_sessions(codex_path, claude_path)
-                cold_map = {session["session_id"]: session for session in cold_sessions}
-                cold_conn = build_fts_index(cold_sessions)
-                search_smart(cold_conn, query, cold_sessions, cold_map, ["codex", "claude"], args.max_results)
-                cold_rebuild_times.append(_ms(_now() - start))
-                if cold_conn is not None:
-                    cold_conn.close()
-
             skill_start = _now()
             candidates = suggest_skill_candidates(index, ["codex", "claude"], max_candidates=5, min_sessions=2)
             skill_ms = _ms(_now() - skill_start)
@@ -161,8 +145,6 @@ def run_benchmark(args: argparse.Namespace) -> str:
 
         finally:
             index.close()
-            if conn is not None:
-                conn.close()
 
         return _format_markdown(
             codex_path=codex_path,
@@ -171,14 +153,11 @@ def run_benchmark(args: argparse.Namespace) -> str:
             messages=messages,
             chars=chars,
             load_ms=load_ms,
-            fts_build_ms=fts_build_ms,
             graph_cold_ms=graph_cold_ms,
             graph_warm_refresh_ms=graph_warm_refresh_ms,
             stats=stats.as_dict(),
             warm_stats=warm_stats.as_dict(),
             query_results=query_results,
-            cold_rebuild_mean_ms=_mean(cold_rebuild_times),
-            cold_rebuild_count=len(cold_rebuild_times),
             skill_ms=skill_ms,
             skill_candidates=len(candidates),
             analysis_ms=analysis_ms,
@@ -199,14 +178,11 @@ def _format_markdown(
     messages: int,
     chars: int,
     load_ms: float,
-    fts_build_ms: float,
     graph_cold_ms: float,
     graph_warm_refresh_ms: float,
     stats: dict,
     warm_stats: dict,
     query_results: list[QueryResult],
-    cold_rebuild_mean_ms: float,
-    cold_rebuild_count: int,
     skill_ms: float,
     skill_candidates: int,
     analysis_ms: float,
@@ -231,10 +207,8 @@ def _format_markdown(
         "| Operation | Mean / elapsed time | Notes |",
         "|-----------|---------------------|-------|",
         f"| Parse JSONL sessions | {load_ms:.1f} ms | Full parser pass over both history sources |",
-        f"| Build in-memory FTS index | {fts_build_ms:.1f} ms | SQLite FTS5 over parsed messages |",
-        f"| Cold graph index build | {graph_cold_ms:.1f} ms | Files seen: {stats['files_seen']}; sessions indexed: {stats['sessions_indexed']} |",
+        f"| Cold index build (graph + FTS5) | {graph_cold_ms:.1f} ms | Files seen: {stats['files_seen']}; sessions indexed: {stats['sessions_indexed']} |",
         f"| Warm graph refresh | {graph_warm_refresh_ms:.1f} ms | Unchanged files: {warm_stats['files_unchanged']}; no JSONL reparse |",
-        f"| Raw JSONL + FTS rebuild + search | {cold_rebuild_mean_ms:.1f} ms | Mean over {cold_rebuild_count} representative cold queries |",
         f"| Skill suggestion pass | {skill_ms:.1f} ms | Returned {skill_candidates} candidates |",
         f"| Session scorecard pass | {analysis_ms:.1f} ms | Scored {scorecards} recent sessions |",
         "",
@@ -269,7 +243,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--max-results", type=int, default=5)
-    parser.add_argument("--cold-queries", type=int, default=3)
     parser.add_argument("--query", action="append", help="Query to benchmark. Can be passed multiple times.")
     return parser.parse_args()
 

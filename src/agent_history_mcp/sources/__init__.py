@@ -47,22 +47,20 @@ class SourceAdapter:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    try:
-        out = []
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    out.append(obj)
-        return out
-    except OSError:
-        return []
+    """Every JSON object in the file. Raises OSError if it can't be read: "unreadable" must not look like "empty"."""
+    out = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
 
 
 def file_token(path: Path) -> str:

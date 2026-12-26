@@ -57,12 +57,15 @@ def iter_codex_session_files(codex_path: Path) -> list[Path]:
 def load_codex_title_index(codex_path: Path) -> dict[str, str]:
     index: dict[str, str] = {}
     index_file = codex_path / "session_index.jsonl"
-    if index_file.exists():
-        for obj in read_jsonl(index_file):
-            sid = obj.get("id", "")
-            name = obj.get("thread_name", "")
-            if sid and name:
-                index[sid] = name
+    try:
+        records = read_jsonl(index_file)
+    except OSError:  # missing or locked: sessions fall back to their file name
+        return index
+    for obj in records:
+        sid = obj.get("id", "")
+        name = obj.get("thread_name", "")
+        if sid and name:
+            index[sid] = name
     return index
 
 
@@ -93,10 +96,12 @@ def _unwrap_output(text: str) -> tuple[str, int | None]:
     return (output if isinstance(output, str) else text), exit_code
 
 
-def parse_codex_session_file(path: Path, title_index: dict[str, str] | None = None) -> dict | None:
+def parse_codex_session_file(
+    path: Path, title_index: dict[str, str] | None = None, full_output: bool = False
+) -> dict | None:
     fname = path.stem
     index = title_index or {}
-    builder = SessionBuilder("codex", fname, str(path))
+    builder = SessionBuilder("codex", fname, str(path), full_output)
     builder.title = next((n for sid, n in index.items() if sid in fname), fname[:60])
     builder.session_date = _date_from_path(path)
     exit_codes: dict[str, int] = {}
@@ -194,7 +199,10 @@ def parse_codex_sessions(codex_path: Path) -> list[dict]:
     index = load_codex_title_index(codex_path)
     sessions = []
     for path in iter_codex_session_files(codex_path):
-        session = parse_codex_session_file(path, index)
+        try:
+            session = parse_codex_session_file(path, index)
+        except OSError:
+            continue
         if session:
             sessions.append(session)
     return sessions

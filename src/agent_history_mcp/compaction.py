@@ -13,17 +13,16 @@ everything, so nothing has to be lost:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
-from .handoff import _clip, _format_digest, _is_prompt_text, digest_session
-from .model import agent_home
+from .handoff import _clip, digest_session
+from .model import Event, agent_home
 from .redact import redact
 from .sources.claude import parse_claude_session_file
 from .sources.codex import parse_codex_session_file
 
 RECALL_SOURCES = ("claude", "codex")
-_ASK_COUNT = 15        # user messages kept in a checkpoint
-_ASK_CHARS = 600       # per message; the full text stays reachable through session_recall
 _WINDOW = 300          # chars of context on each side of a recall match
 _MESSAGE_CHARS = 20000
 _SAFE_ID_RE = re.compile(r"^[\w.-]+$")
@@ -43,18 +42,11 @@ def find_transcript(session_id: str, source: str, root: Path) -> Path | None:
     return max(matches, key=lambda p: p.stat().st_mtime) if matches else None
 
 
-def load_session(path: Path, source: str) -> dict | None:
+def load_session(path: Path, source: str, full_output: bool = False) -> dict | None:
     # Subagent transcripts are skipped: compaction only drops the main conversation.
     if source == "claude":
-        return parse_claude_session_file(path, include_subagents=False)
-    return parse_codex_session_file(path)
-
-
-def _user_asks(session: dict) -> list[tuple[int, str]]:
-    return [
-        (i, m["text"]) for i, m in enumerate(session["messages"])
-        if m["role"] == "user" and _is_prompt_text(m["text"])
-    ]
+        return parse_claude_session_file(path, include_subagents=False, full_output=full_output)
+    return parse_codex_session_file(path, full_output=full_output)
 
 
 def build_checkpoint(session: dict, session_id: str, source: str, trigger: str = "") -> str:
@@ -65,23 +57,25 @@ def build_checkpoint(session: dict, session_id: str, source: str, trigger: str =
         "git_branch": session["git_branch"],
     }
     digest = digest_session(row, events)
-    asks = _user_asks(session)
-    earlier = sum(1 for e in events if e.meta.get("signal") == "compact")
-    lines = [
-        f"# Checkpoint saved before context compaction{f' ({trigger})' if trigger else ''}",
-        f"Session `{session_id}` ({source}), {len(asks)} user messages, {earlier} earlier compaction(s).",
-        "",
-    ]
-    if asks:
-        shown = asks[-_ASK_COUNT:]
-        lines.append(f"## User messages, last {len(shown)} of {len(asks)} (long ones clipped; [mN] = message number)")
-        lines.extend(f"- [m{i}] {_clip(text, _ASK_CHARS)}" for i, text in shown)
-        lines.append("")
-    lines.extend(_format_digest(digest, compact=True, root=session.get("project") or ""))
+    # Only what native summaries lose. On 514 real compactions they already covered 85% of the user
+    # messages and 92% of the "where it stopped" notes, but missed about 80% of the failed commands.
+    # The hook cannot compare with the summary itself: SessionStart runs before the summary is available.
+    lines = [f"# Kept from before context compaction{f' ({trigger})' if trigger else ''}"]
+    if digest.open_todos:
+        lines.append("**Open todos:**")
+        lines.extend(f"- [ ] {_clip(t, 120)}" for t in digest.open_todos[:5])
+    dead = [(cmd, n) for cmd, n, recovered in digest.dead_ends if not recovered][:3]
+    if dead:
+        lines.append("**Failed repeatedly (don't retry blindly):**")
+        lines.extend(f"- `{_clip(cmd, 100)}` failed {n}×" for cmd, n in dead)
+    repeated = {cmd for cmd, _ in dead}
+    failed = [(cmd, err) for cmd, err in digest.unresolved if " ".join(cmd.split()) not in repeated][:3]
+    if failed:
+        lines.append("**Last failed, no later success seen:**")
+        lines.extend(f"- `{_clip(cmd, 100)}` → {_clip(err, 100)}" for cmd, err in failed)
     lines.append(
-        "The summary above may have dropped exact wording, code, errors and decisions. They are still on disk: "
-        f'call session_recall(session_id="{session_id}", source="{source}", query="...") to search them, '
-        "or pass message=N to read message [mN] in full."
+        "For exact wording, code, errors or decisions the summary dropped, call "
+        f'session_recall(session_id="{session_id}", source="{source}", query="...").'
     )
     return redact("\n".join(lines))
 
@@ -106,45 +100,83 @@ def read_checkpoint(source: str, session_id: str) -> str:
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
 
-def _snippet(text: str, terms: list[str]) -> str:
-    lowered = text.lower()
-    at = min((lowered.find(t) for t in terms if t in lowered), default=0)
-    start = max(0, at - _WINDOW)
-    body = " ".join(text[start: at + _WINDOW].split())
-    return ("…" if start else "") + body + ("…" if at + _WINDOW < len(text) else "")
+def _event_text(e: Event) -> str:
+    return " ".join(filter(None, (e.command, " ".join(e.paths), e.text)))
 
 
-def recall(session: dict, query: str = "", message: int | None = None, max_hits: int = 5) -> str:
-    """Search one session's full transcript, or return one message in full."""
+def _best_window(lowered: str, terms: list[str]) -> tuple[int, int]:
+    """(how many different terms, where) for the stretch of text that holds the most of them."""
+    found = sorted((m.start(), t) for t in terms for m in re.finditer(re.escape(t), lowered))
+    best, at, left = 0, 0, 0
+    inside: Counter = Counter()
+    for pos, term in found:
+        inside[term] += 1
+        while pos - found[left][0] > _WINDOW:
+            old = found[left][1]
+            inside[old] -= 1
+            if not inside[old]:
+                del inside[old]
+            left += 1
+        if len(inside) > best:
+            best, at = len(inside), found[left][0]
+    return best, at
+
+
+def _snippet(text: str, at: int) -> str:
+    start, end = max(0, at - _WINDOW // 2), at + _WINDOW * 3 // 2
+    return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
+
+
+def _page(head: str, text: str, offset: int) -> str:
+    text = redact(text)  # before cutting, so a cut can't hide a secret from the patterns
+    offset = max(0, offset)
+    end = offset + _MESSAGE_CHARS
+    more = f"\n…[{len(text) - end} more chars; continue with offset={end}]" if len(text) > end else ""
+    return f"{head}\n{text[offset:end]}{more}"
+
+
+def recall(
+    session: dict, query: str = "", message: int | None = None, max_hits: int = 5,
+    event: int | None = None, offset: int = 0,
+) -> str:
+    """Search one session's full transcript, or return one message or tool event in full."""
     messages = session["messages"]
     if message is not None:
         if not 0 <= message < len(messages):
             return f"message must be between 0 and {len(messages) - 1}."
         m = messages[message]
-        text = m["text"]
-        more = f"\n…[{len(text) - _MESSAGE_CHARS} more chars]" if len(text) > _MESSAGE_CHARS else ""
-        return f"[m{message}] {m['role']} {m['ts']}\n{text[:_MESSAGE_CHARS]}{more}"
+        return _page(f"[m{message}] {m['role']} {m['ts']}", m["text"], offset)
+    if event is not None:
+        e = next((e for e in session["events"] if e.idx == event), None)
+        if e is None:
+            return f"No event e{event} in session {session['session_id']}."
+        return _page(f"[e{event}] {e.kind} {e.tool} {e.ts[:16]}", _event_text(e), offset)
 
-    terms = [t for t in re.findall(r"\w[\w.-]*", (query or "").lower()) if len(t) > 1]
+    terms = list(dict.fromkeys(t for t in re.findall(r"\w[\w.-]*", (query or "").lower()) if len(t) > 1))
     if not terms:
-        return "Pass a query, or message=N to read one message in full."
-    # Messages hold full text; tool events hold commands, paths and the first 500 chars of output.
+        return "Pass a query, or message=N / event=N to read one item in full."
+    # Skip session_recall itself: its calls repeat the query, so they always looked like the best match.
     candidates = [(f"m{i}", f"{m['role']} {m['ts']}", m["text"]) for i, m in enumerate(messages)]
     candidates += [
-        (f"e{e.idx}", f"{e.kind} {e.tool} {e.ts[:16]}", " ".join(filter(None, (e.command, " ".join(e.paths), e.text))))
-        for e in session["events"] if e.kind in ("tool_call", "tool_result")
+        (f"e{e.idx}", f"{e.kind} {e.tool} {e.ts[:16]}", _event_text(e))
+        for e in session["events"] if e.kind in ("tool_call", "tool_result") and not e.tool.endswith("session_recall")
     ]
     scored = []
     for order, (ref, label, text) in enumerate(candidates):
         lowered = text.lower()
         score = sum(1 for t in terms if t in lowered)
         if score:
-            scored.append((score, order, ref, label, text))
+            near, _at = _best_window(lowered, terms)
+            scored.append((near, score, order, ref, label, text))
     if not scored:
         return f"No match for {query!r} in session {session['session_id']}."
+    # Words close together first: a long output can contain every word somewhere without being about them.
     # ponytail: substring term counting, no ranking model; add BM25 if recall quality is poor.
-    scored.sort(key=lambda s: (-s[0], -s[1]))
-    lines = [f"{len(scored)} match(es) for {query!r}; showing {min(max_hits, len(scored))}. Read one message in full with message=N."]
-    for score, _order, ref, label, text in scored[:max(1, max_hits)]:
-        lines.append(f"\n[{ref}] {label} ({score}/{len(terms)} terms)\n{_snippet(text, terms)}")
+    scored.sort(key=lambda s: (-s[0], -s[1], -s[2]))
+    lines = [f"{len(scored)} match(es) for {query!r}; showing {min(max_hits, len(scored))}. Read one in full: [mN] with message=N, [eN] with event=N."]
+    for _near, score, _order, ref, label, text in scored[:max(1, max_hits)]:
+        text = redact(text)
+        _n, at = _best_window(text.lower(), terms)
+        where = f", at char {at} of {len(text)}" if len(text) > _MESSAGE_CHARS else ""
+        lines.append(f"\n[{ref}] {label} ({score}/{len(terms)} terms{where})\n{_snippet(text, at)}")
     return "\n".join(lines)
