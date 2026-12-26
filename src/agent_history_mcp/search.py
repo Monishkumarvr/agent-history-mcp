@@ -9,8 +9,8 @@ Search across unified session message lists.
 """
 
 from __future__ import annotations
-import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -79,7 +79,9 @@ def _fts_query(query: str) -> str:
     Quoting each word keeps punctuation from being read as FTS5 syntax. OR is there because the
     words of a query are usually spread over several messages of the right session.
     """
-    words = list(dict.fromkeys(re.findall(r"\w+", query.lower())))
+    # Marks (category M) are Hindi vowel signs and separate accents: part of the word, though not "alnum".
+    spaced = "".join(c if c.isalnum() or c == "_" or unicodedata.category(c)[0] == "M" else " " for c in query.lower())
+    words = list(dict.fromkeys(spaced.split()))
     useful = [w for w in words if len(w) > 1 and w not in _STOP_WORDS]
     return " OR ".join(f'"{w}"' for w in useful or words)
 

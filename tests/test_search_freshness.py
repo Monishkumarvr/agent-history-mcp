@@ -59,6 +59,13 @@ class SearchFreshnessTests(unittest.TestCase):
         for query in ("", "?!", "__"):
             self.assertEqual(self.ids(query), [], query)
 
+    def test_hindi_and_separate_accents_stay_whole_words(self):
+        _append_jsonl(self.first, _codex_msg("user", "हिन्दी e\u0301le\u0301phant"))
+        _append_jsonl(self.second, _codex_msg("user", "ह x न x द le le phant"))
+        self.index.refresh(adapters=self.adapters)
+        for query in ("हिन्दी", "e\u0301le\u0301phant", "éléphant"):
+            self.assertEqual(self.ranked(query), ["first"], query)
+
     def test_a_rare_word_once_in_a_long_session_beats_a_common_word_everywhere(self):
         _append_jsonl(self.first, _codex_msg("user", "ostrich importer"))
         for n in range(30):

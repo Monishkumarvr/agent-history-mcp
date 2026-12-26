@@ -141,7 +141,7 @@ def search_history(
         return "No sessions found. Check the history paths (CLAUDE_PATH, CODEX_PATH, GEMINI_PATH, OPENCODE_DB, CURSOR_PATH)."
 
     marks.append(time.perf_counter())
-    hits = search_smart(index, query, valid, max_results, project)
+    hits = search_smart(index, query, valid, max(1, max_results), project)
     marks.append(time.perf_counter())
     log.info("search_history: index check %.2f s, search %.2f s", marks[1] - marks[0], marks[2] - marks[1])
     return format_hits(hits, query) + note
