@@ -62,7 +62,7 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 
 | Area | Tool | What it does |
 |------|------|--------------|
-| Search | `search_history` | Word search across every agent. A session needs only some of the words; rare words count most. Falls back to fuzzy matching when no word is found. Optional `project` filter. |
+| Search | `search_history` | Word search over messages and command output, across every agent. A session needs only some of the words; rare words count most. A match in command output is shown with the result. Falls back to fuzzy matching when no word is found. Optional `project` filter. |
 | | `search_graph` | Relationship search over extracted commands, paths, APIs, errors and topics. |
 | | `list_sessions`, `get_session` | Browse sessions; `include_tools=true` interleaves commands, edits and errors. |
 | Context bridge | `handoff_brief` | Where the latest sessions in a repo stopped: goal, open todos, files touched, command outcomes, unresolved errors, dead ends, latest checkpoint, live git state. |
@@ -262,6 +262,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 - Cross-agent comparisons and skill outcome numbers are directional, not controlled experiments.
 - Session scorecards are rule-based heuristics, not a measure of final code quality.
 - The first index build over a large history can take a while. Later refreshes only parse changed units.
+- `search_history` covers the first 8,000 characters of each command output, and not the commands themselves: adding them made results worse. The first refresh after upgrading reads every session again to add the output; searches keep answering from the old index meanwhile.
 - `session_recall` searches messages, commands and full tool outputs, but not the file text an agent passed to a write or edit tool. It re-reads the transcript on every call.
 - Compaction checkpoints need the agent's hooks: Claude Code, or Codex 0.150 and later. Gemini CLI, Cursor and OpenCode are not covered.
 
@@ -271,13 +272,23 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the landscape research and planned wo
 
 Measured on one Windows laptop against its own history (579 sessions, 7.2 GB index). Treat these as a guide, not a general claim. Search times are for a server that is already running; the first search after a start can take about a second.
 
-| `search_history` | Before December 2026 | Now |
+| `search_history` | Before December 2026 | Messages only |
 |---|---|---|
 | Right session in the first five (160 searches with a known answer) | 21.2% | 70.6% |
 | Same, with a `project` filter | 49.4% | 82.5% |
 | Time per search | 3.3–4.8 s (3 runs) | 0.08 s median, 0.18 s slowest (20 runs) |
 
 Mixing graph results into the new word search lowered the first figure from 70.6% to 60.0%, so `search_history` no longer uses the graph. `search_graph` still does.
+
+`search_history` now also searches command output. Compared on a smaller index of 173 sessions, with 86 new questions written and fixed before either version was asked:
+
+| `search_history` | Messages only | With command output |
+|---|---|---|
+| Right session in the first five | 47 of 86 | 62 of 86 |
+| Same, questions about command output | 21 of 45 | 34 of 45 |
+| Same, questions about chat | 26 of 41 | 28 of 41 |
+| Time per search, median | 0.17 s | 0.43 s |
+| Index size | 1.21 GB | 1.37 GB |
 
 Two scripts let you measure on your own history:
 

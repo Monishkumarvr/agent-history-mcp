@@ -35,6 +35,7 @@ RELATED_MIN_DF_CAP = 25      # ...unless the corpus is small enough that 2% is u
 
 WRITE_WAIT_SECONDS = 120     # how long to wait for another process that is refreshing the index
 _FTS_SLOT = 1 << 20          # message rowids in msg_fts are fts_state.id * _FTS_SLOT + msg_idx
+_FTS_OUTPUT = _FTS_SLOT // 2  # tool outputs use the upper half of the slot: ... + _FTS_OUTPUT + event idx
 
 
 @dataclass(frozen=True)
@@ -425,6 +426,13 @@ class HistoryGraphIndex:
                 session_key TEXT NOT NULL UNIQUE,
                 token TEXT NOT NULL
             );
+
+            -- Files whose tool output is in msg_fts. Older versions do not write it, so a file they
+            -- indexed has no matching row here and is read again.
+            CREATE TABLE IF NOT EXISTS output_files (
+                path TEXT PRIMARY KEY,
+                change_token TEXT NOT NULL
+            );
             """
         )
         try:
@@ -579,7 +587,11 @@ class HistoryGraphIndex:
         return stats
 
     def _known_files(self) -> dict[str, sqlite3.Row]:
-        rows = self.conn.execute("SELECT path, source, session_key, change_token FROM files").fetchall()
+        rows = self.conn.execute(
+            "SELECT f.path, f.source, f.session_key, "
+            "CASE WHEN o.change_token = f.change_token THEN f.change_token END AS change_token "
+            "FROM files f LEFT JOIN output_files o ON o.path = f.path"
+        ).fetchall()
         return {row["path"]: row for row in rows}
 
     def _count_pending(self, discovered: dict[str, tuple[SourceAdapter, object]], scanned_sources: set[str]) -> int:
@@ -624,6 +636,7 @@ class HistoryGraphIndex:
                 if row["session_key"]:
                     self._delete_session(row["session_key"])
                 self.conn.execute("DELETE FROM files WHERE path = ?", (path,))
+                self.conn.execute("DELETE FROM output_files WHERE path = ?", (path,))
                 stats.files_removed += 1
 
         for path_key, (adapter, unit) in discovered.items():
@@ -657,6 +670,9 @@ class HistoryGraphIndex:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (path_key, adapter.name, session_key, unit.change_token, time.time()),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO output_files(path, change_token) VALUES (?, ?)", (path_key, unit.change_token)
             )
             if known:
                 stats.files_changed += 1
@@ -696,7 +712,7 @@ class HistoryGraphIndex:
     def _sync_fts(self) -> None:
         changed, gone = self._stale_fts() or ((), ())
         for state_id in gone:
-            self._clear_fts(state_id)
+            self._clear_fts(state_id, 0, _FTS_SLOT)
             self.conn.execute("DELETE FROM fts_state WHERE id = ?", (state_id,))
         for session_key, token in changed:
             self.conn.execute(
@@ -704,7 +720,7 @@ class HistoryGraphIndex:
                 "ON CONFLICT(session_key) DO UPDATE SET token = excluded.token", (session_key, token),
             )
             state_id = self.conn.execute("SELECT id FROM fts_state WHERE session_key = ?", (session_key,)).fetchone()[0]
-            self._clear_fts(state_id)
+            self._clear_fts(state_id, 0, _FTS_OUTPUT)
             self.conn.execute(
                 "INSERT INTO msg_fts(rowid, text, session_id, source, role, msg_idx) "
                 "SELECT ? + m.msg_idx, m.text, s.session_id, s.source, m.role, m.msg_idx "
@@ -712,9 +728,31 @@ class HistoryGraphIndex:
                 (state_id * _FTS_SLOT, session_key),
             )
 
-    def _clear_fts(self, state_id: int) -> None:
+    def _clear_fts(self, state_id: int, start: int, stop: int) -> None:
         first = state_id * _FTS_SLOT
-        self.conn.execute("DELETE FROM msg_fts WHERE rowid BETWEEN ? AND ?", (first, first + _FTS_SLOT - 1))
+        self.conn.execute("DELETE FROM msg_fts WHERE rowid BETWEEN ? AND ?", (first + start, first + stop - 1))
+
+    def _index_outputs(self, session: dict, session_key: str) -> None:
+        """Tool outputs go straight into the word index: the events table only keeps their first 500 characters."""
+        # An empty token makes _sync_fts add the messages of a session it has not seen.
+        self.conn.execute("INSERT OR IGNORE INTO fts_state(session_key, token) VALUES (?, '')", (session_key,))
+        state_id = self.conn.execute("SELECT id FROM fts_state WHERE session_key = ?", (session_key,)).fetchone()[0]
+        rows, msg_idx = [], -1
+        for event in session.get("events") or []:
+            if event.kind in ("user", "assistant"):
+                msg_idx += 1  # one such event per message, so this is the message the output came after
+            elif event.search_text:
+                rows.append((state_id * _FTS_SLOT + _FTS_OUTPUT + event.idx, event.search_text,
+                             session["session_id"], session["source"], "tool", max(msg_idx, 0)))
+        try:
+            self._clear_fts(state_id, _FTS_OUTPUT, _FTS_SLOT)
+            self.conn.executemany(
+                "INSERT INTO msg_fts(rowid, text, session_id, source, role, msg_idx) VALUES (?, ?, ?, ?, ?, ?)", rows
+            )
+        except sqlite3.OperationalError as exc:
+            if "msg_fts" not in str(exc) and "fts5" not in str(exc):
+                raise
+            # no FTS5 in this Python build
 
     def _insert_nodes(self, nodes: dict[str, tuple[str, str]]) -> None:
         """nodes maps node_key -> (kind, value); an existing node keeps its first value."""
@@ -799,6 +837,7 @@ class HistoryGraphIndex:
             """,
             [(session_key, *event.as_row()) for event in events],
         )
+        self._index_outputs(session, session_key)
         self.conn.executemany(
             """
             INSERT OR REPLACE INTO api_calls(

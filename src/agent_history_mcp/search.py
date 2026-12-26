@@ -2,8 +2,8 @@
 Search across unified session message lists.
 
   1. FTS5 (stdlib sqlite3): any of the query's words may match, and BM25 (SQLite's relevance
-     score: rare words count more, long messages count less) ranks the messages. A session is
-     as good as its single best message.
+     score: rare words count more, long messages count less) ranks the messages and the tool
+     outputs. A session is as good as its single best one.
   2. Answer-aware context: returns Q/A pairs (problem + solution) instead of +/-N neighbours
   3. rapidfuzz fallback: when no word matches anywhere, or Python was built without FTS5
 """
@@ -22,11 +22,12 @@ class SearchHit:
     session_title: str
     session_date:  str
     source:        str           # claude | codex | gemini | opencode | cursor
-    matched_role:  str           # "user" | "assistant"; which message triggered the match
+    matched_role:  str           # "user" | "assistant" | "tool"; what triggered the match
     question_text: str | None    # user-side message text (may be None at session boundary)
     question_ts:   str | None
     answer_text:   str | None    # assistant-side message text (may be None at session boundary)
     answer_ts:     str | None
+    output_text:   str | None = None  # the matching part of a tool output
 
 
 # Private helper: answer-aware Q&A pair
@@ -101,26 +102,29 @@ def search_fts(
     if not match:
         return []
     rows = index.conn.execute(
-        "SELECT source, session_id, role, msg_idx, rank FROM msg_fts WHERE msg_fts MATCH ?", (match,)
+        "SELECT source, session_id, role, msg_idx, rank, rowid FROM msg_fts WHERE msg_fts MATCH ?", (match,)
     ).fetchall()
 
     # Newest session first, so equal ranks resolve the same way on every machine.
     sessions = index.session_rows(sources, project, order="session_date DESC, ended_at DESC")
     position = {(s["source"], s["session_id"]): i for i, s in enumerate(sessions)}
 
-    best: dict[int, tuple] = {}  # position -> (rank, position, msg_idx, role); lower rank is better
-    for source, session_id, role, msg_idx, rank in rows:
+    best: dict[int, tuple] = {}  # position -> (rank, position, msg_idx, role, rowid); lower rank is better
+    for source, session_id, role, msg_idx, rank, rowid in rows:
         at = position.get((source, session_id))
         if at is not None:
-            found = (rank, at, msg_idx, role)
+            found = (rank, at, msg_idx, role, rowid)
             best[at] = min(found, best.get(at, found))
 
     hits: list[SearchHit] = []
-    for _rank, at, msg_idx, role in sorted(best.values())[:max_results]:
+    for _rank, at, msg_idx, role, rowid in sorted(best.values())[:max_results]:
         session = index.load_session(sessions[at]["session_key"])
-        if session is None or msg_idx >= len(session["messages"]):
+        if session is None or (role != "tool" and msg_idx >= len(session["messages"])):
             continue  # another process re-indexed this session between the two reads
-        q, a = _build_qa_pair(session, msg_idx)
+        q, a = _build_qa_pair(session, msg_idx) if msg_idx < len(session["messages"]) else (None, None)
+        output = index.conn.execute(
+            "SELECT snippet(msg_fts, 0, '', '', '...', 64) FROM msg_fts WHERE msg_fts MATCH ? AND rowid = ?", (match, rowid)
+        ).fetchone() if role == "tool" else None
         hits.append(SearchHit(
             session_id    = session["session_id"],
             session_title = session["session_title"],
@@ -131,6 +135,7 @@ def search_fts(
             question_ts   = q["ts"]          if q else None,
             answer_text   = a["text"][:1500] if a else None,
             answer_ts     = a["ts"]          if a else None,
+            output_text   = output[0][:1500] if output else None,
         ))
 
     return hits
@@ -240,6 +245,11 @@ def format_hits(hits: list[SearchHit], query: str) -> str:
             lines.append(hit.answer_text)
         elif hit.question_text is not None:
             lines.append("[ANSWER] (no response recorded)")
+
+        if hit.output_text is not None:
+            lines.append("")
+            lines.append("[MATCHING TOOL OUTPUT]")
+            lines.append(hit.output_text)
 
         lines.append("")
 
