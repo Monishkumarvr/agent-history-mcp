@@ -20,6 +20,15 @@ from agent_history_mcp.sources.codex import CodexAdapter
 from test_graph import _append_jsonl, _codex_msg
 
 
+def _run(path, call_id, output, tool="exec_command"):
+    """One command and its output, as Codex writes them."""
+    ts = "2026-05-07T10:00:00Z"
+    _append_jsonl(path, {"type": "response_item", "timestamp": ts, "payload": {
+        "type": "function_call", "name": tool, "call_id": call_id, "arguments": json.dumps({"cmd": "make deploy"})}})
+    _append_jsonl(path, {"type": "response_item", "timestamp": ts, "payload": {
+        "type": "function_call_output", "call_id": call_id, "output": output}})
+
+
 class SearchFreshnessTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -124,6 +133,37 @@ class SearchFreshnessTests(unittest.TestCase):
         self.assertFalse(self.index.searchable())
         self.index.refresh(adapters=self.adapters)
         self.assertEqual(self.fts("walrus"), 2)
+
+    def test_finds_words_deep_in_tool_output_and_shows_them(self):
+        _run(self.first, "c1", "filler line\n" * 300 + "narwhal exited early\n" + "filler line\n" * 300)
+        _run(self.second, "c2", "narwhal", tool="mcp__agent-history__search_history")
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual(self.ranked("narwhal"), ["first"])  # the other only quotes a search result
+        hit = search_smart(self.index, "narwhal", ["codex"], 5)[0]
+        self.assertIn("narwhal exited early", hit.output_text)
+        self.assertLess(len(hit.output_text), 1500)
+        self.assertIn("walrus importer needs a retry", hit.answer_text)
+        self.assertEqual(self.fts("deploy"), 0)  # commands are not searched
+        _append_jsonl(self.first, _codex_msg("user", "one more line"))
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual((self.fts("narwhal"), self.fts("walrus")), (1, 2))
+        self.first.unlink()
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual((self.fts("narwhal"), self.pending()), (0, 0))
+
+    def test_tool_output_is_masked_in_the_index(self):
+        key = "-----BEGIN PRIVATE KEY-----\n" + "narwhalkey\n" * 100 + "-----END PRIVATE KEY-----"
+        _run(self.first, "c1", "password=hunter2pelt\n" + "x\n" * 3800 + key)  # the key crosses the length limit
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual((self.fts("hunter2pelt"), self.fts("narwhalkey"), self.fts("password")), (0, 0, 1))
+
+    def test_adds_tool_output_to_sessions_an_older_version_indexed(self):
+        _run(self.first, "c1", "narwhal")
+        self.index.refresh(adapters=self.adapters)
+        self.index.conn.executescript("DELETE FROM msg_fts WHERE role = 'tool'; DELETE FROM output_files;")
+        self.assertEqual(self.pending(), 2)
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual((self.fts("narwhal"), self.fts("walrus"), self.pending()), (1, 2, 0))
 
     def test_reads_work_and_no_wait_gives_up_while_another_process_writes(self):
         writer = sqlite3.connect(self.db)

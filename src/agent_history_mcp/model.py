@@ -278,6 +278,7 @@ class Event:
     exit_code: int | None = None
     call_id: str = ""
     meta: dict = field(default_factory=dict)
+    search_text: str = ""          # longer copy of a tool output; goes to the word index only
 
     def as_row(self) -> tuple:
         return (
@@ -290,6 +291,7 @@ class Event:
 
 _TEXT_PREVIEW = 400
 _TOOL_TEXT = 500
+_SEARCH_TEXT = 8000  # output kept for word search: 500 characters found nothing extra, 4000 to 20000 did about equally well
 
 
 def _first(d: dict, *keys):
@@ -551,6 +553,10 @@ class SessionBuilder:
             command=call.command if call else "", cmd_sig=call.cmd_sig if call else "",
             paths=list(call.paths) if call else [], is_error=bool(is_error),
             exit_code=exit_code, call_id=call_id or "", meta=meta,
+            # Output of our own searches quotes other sessions, so it would point to the wrong one.
+            # Masked before the cut, with room to spare: a private key is only recognised by its last line.
+            search_text="" if self.full_output or "agent-history" in tool.replace("_", "-")
+            else redact(text[:_SEARCH_TEXT + 4000])[:_SEARCH_TEXT],
         ))
 
     def set_exit_code(self, call_id: str, exit_code: int | None) -> None:
