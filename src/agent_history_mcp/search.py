@@ -13,6 +13,8 @@ import sqlite3
 import unicodedata
 from dataclasses import dataclass
 
+from .graph import FTS_SLOT
+
 
 # Data model
 
@@ -101,30 +103,33 @@ def search_fts(
     match = _fts_query(query)
     if not match:
         return []
-    rows = index.conn.execute(
-        "SELECT source, session_id, role, msg_idx, rank, rowid FROM msg_fts WHERE msg_fts MATCH ?", (match,)
-    ).fetchall()
+    # Only the row number and score: the other columns are stored after the text, so reading them
+    # here would load the whole text of every matching row.
+    rows = index.conn.execute("SELECT rank, rowid FROM msg_fts WHERE msg_fts MATCH ?", (match,)).fetchall()
 
     # Newest session first, so equal ranks resolve the same way on every machine.
     sessions = index.session_rows(sources, project, order="session_date DESC, ended_at DESC")
-    position = {(s["source"], s["session_id"]): i for i, s in enumerate(sessions)}
+    position = {s["session_key"]: i for i, s in enumerate(sessions)}
+    position = {state_id: position.get(key) for state_id, key in index.conn.execute("SELECT id, session_key FROM fts_state")}
 
-    best: dict[int, tuple] = {}  # position -> (rank, position, msg_idx, role, rowid); lower rank is better
-    for source, session_id, role, msg_idx, rank, rowid in rows:
-        at = position.get((source, session_id))
+    best: dict[int, tuple] = {}  # position -> (rank, position, rowid); lower rank is better
+    for rank, rowid in rows:
+        at = position.get(rowid // FTS_SLOT)
         if at is not None:
-            found = (rank, at, msg_idx, role, rowid)
+            found = (rank, at, rowid)
             best[at] = min(found, best.get(at, found))
 
     hits: list[SearchHit] = []
-    for _rank, at, msg_idx, role, rowid in sorted(best.values())[:max_results]:
+    for _rank, at, rowid in sorted(best.values())[:max_results]:
         session = index.load_session(sessions[at]["session_key"])
-        if session is None or (role != "tool" and msg_idx >= len(session["messages"])):
-            continue  # another process re-indexed this session between the two reads
+        row = index.conn.execute(
+            "SELECT role, msg_idx, CASE role WHEN 'tool' THEN snippet(msg_fts, 0, '', '', '...', 64) END "
+            "FROM msg_fts WHERE msg_fts MATCH ? AND rowid = ?", (match, rowid)
+        ).fetchone()
+        if session is None or row is None or (row[0] != "tool" and row[1] >= len(session["messages"])):
+            continue  # another process re-indexed this session between the reads
+        role, msg_idx, output = row
         q, a = _build_qa_pair(session, msg_idx) if msg_idx < len(session["messages"]) else (None, None)
-        output = index.conn.execute(
-            "SELECT snippet(msg_fts, 0, '', '', '...', 64) FROM msg_fts WHERE msg_fts MATCH ? AND rowid = ?", (match, rowid)
-        ).fetchone() if role == "tool" else None
         hits.append(SearchHit(
             session_id    = session["session_id"],
             session_title = session["session_title"],
@@ -135,7 +140,7 @@ def search_fts(
             question_ts   = q["ts"]          if q else None,
             answer_text   = a["text"][:1500] if a else None,
             answer_ts     = a["ts"]          if a else None,
-            output_text   = output[0][:1500] if output else None,
+            output_text   = output[:1500] if output else None,
         ))
 
     return hits

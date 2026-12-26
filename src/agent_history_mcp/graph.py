@@ -34,8 +34,8 @@ RELATED_MAX_DF_SHARE = 0.02  # terms in more than 2% of sessions don't link sess
 RELATED_MIN_DF_CAP = 25      # ...unless the corpus is small enough that 2% is under 25
 
 WRITE_WAIT_SECONDS = 120     # how long to wait for another process that is refreshing the index
-_FTS_SLOT = 1 << 20          # message rowids in msg_fts are fts_state.id * _FTS_SLOT + msg_idx
-_FTS_OUTPUT = _FTS_SLOT // 2  # tool outputs use the upper half of the slot: ... + _FTS_OUTPUT + event idx
+FTS_SLOT = 1 << 20           # message rowids in msg_fts are fts_state.id * FTS_SLOT + msg_idx
+_FTS_OUTPUT = FTS_SLOT // 2  # tool outputs use the upper half of the slot: ... + _FTS_OUTPUT + event idx
 
 
 @dataclass(frozen=True)
@@ -712,7 +712,7 @@ class HistoryGraphIndex:
     def _sync_fts(self) -> None:
         changed, gone = self._stale_fts() or ((), ())
         for state_id in gone:
-            self._clear_fts(state_id, 0, _FTS_SLOT)
+            self._clear_fts(state_id, 0, FTS_SLOT)
             self.conn.execute("DELETE FROM fts_state WHERE id = ?", (state_id,))
         for session_key, token in changed:
             self.conn.execute(
@@ -725,11 +725,11 @@ class HistoryGraphIndex:
                 "INSERT INTO msg_fts(rowid, text, session_id, source, role, msg_idx) "
                 "SELECT ? + m.msg_idx, m.text, s.session_id, s.source, m.role, m.msg_idx "
                 "FROM messages m JOIN sessions s ON s.session_key = m.session_key WHERE m.session_key = ?",
-                (state_id * _FTS_SLOT, session_key),
+                (state_id * FTS_SLOT, session_key),
             )
 
     def _clear_fts(self, state_id: int, start: int, stop: int) -> None:
-        first = state_id * _FTS_SLOT
+        first = state_id * FTS_SLOT
         self.conn.execute("DELETE FROM msg_fts WHERE rowid BETWEEN ? AND ?", (first + start, first + stop - 1))
 
     def _index_outputs(self, session: dict, session_key: str) -> None:
@@ -742,10 +742,10 @@ class HistoryGraphIndex:
             if event.kind in ("user", "assistant"):
                 msg_idx += 1  # one such event per message, so this is the message the output came after
             elif event.search_text:
-                rows.append((state_id * _FTS_SLOT + _FTS_OUTPUT + event.idx, event.search_text,
+                rows.append((state_id * FTS_SLOT + _FTS_OUTPUT + event.idx, event.search_text,
                              session["session_id"], session["source"], "tool", max(msg_idx, 0)))
         try:
-            self._clear_fts(state_id, _FTS_OUTPUT, _FTS_SLOT)
+            self._clear_fts(state_id, _FTS_OUTPUT, FTS_SLOT)
             self.conn.executemany(
                 "INSERT INTO msg_fts(rowid, text, session_id, source, role, msg_idx) VALUES (?, ?, ?, ?, ?, ?)", rows
             )

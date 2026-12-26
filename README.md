@@ -287,8 +287,10 @@ Mixing graph results into the new word search lowered the first figure from 70.6
 | Right session in the first five | 47 of 86 | 62 of 86 |
 | Same, questions about command output | 21 of 45 | 34 of 45 |
 | Same, questions about chat | 26 of 41 | 28 of 41 |
-| Time per search, median | 0.17 s | 0.43 s |
+| Time per search, median | 0.18 s | 0.20 s |
 | Index size | 1.21 GB | 1.37 GB |
+
+On the full history (about 560 sessions competing, 83 of the questions), the right session was in the first five 44 times with messages only and 57 times with command output. A search took 0.23 s and 0.24 s. Adding the output to that 7.2 GB index took 9 minutes, once, with up to 2.9 GB of memory.
 
 Two scripts let you measure on your own history:
 
