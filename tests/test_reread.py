@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -31,27 +32,49 @@ class RereadGuardTests(unittest.TestCase):
             payload["agent_id"] = agent
         return reread.check(payload)
 
-    def test_repeat_denied_once_then_allowed(self):
+    def outcomes(self):
+        return [json.loads(line)["o"] for line in reread._log_file().read_text(encoding="utf-8").splitlines()]
+
+    def test_observe_is_default_and_never_blocks(self):
+        self.assertEqual([self.read(), self.read(), self.read()], ["", "", ""])
+        self.assertEqual(self.outcomes(), ["allow", "would_deny", "would_deny"])
+        reread.reset("s1")                                       # compaction keeps the log
+        self.assertEqual(self.read(), "")
+        self.assertEqual(self.outcomes()[-1], "allow")
+        status = reread.status()
+        self.assertIn("re-read guard: observe", status)
+        self.assertIn("logged 4 Reads: 2 allowed, 2 would be blocked", status)
+        self.assertNotIn("a.py", reread._log_file().read_text(encoding="utf-8"))  # no paths in the log
+
+    def test_on_denies_once_then_allows(self):
+        reread.set_mode("on")
         self.assertEqual(self.read(), "")
         self.assertIn("already read a.py", self.read())
         self.assertEqual(self.read(), "")  # repeating the Read gets through
         self.assertIn("already read", self.read())
+        self.assertEqual(self.outcomes(), ["allow", "deny", "retry", "deny"])
 
     def test_change_range_subagent_and_reset_allow(self):
+        reread.set_mode("on")
         self.assertEqual(self.read(), "")
         self.assertEqual(self.read(offset=10, limit=5), "")    # different range
         self.assertEqual(self.read(agent="sub1"), "")          # subagent has its own context
-        self.assertEqual(self.read(session="s2"), "")
+        self.assertEqual(self.read(session="s10"), "")
         os.utime(self.file, ns=(1, 1))                          # file changed
         self.assertEqual(self.read(), "")
-        reread.reset("s1")                                       # compaction
+        self.assertEqual(self.read(session="s10"), "")
+        reread.reset("s1")                                       # compaction, s1 and its subagent only
         self.assertEqual(self.read(), "")
+        self.assertEqual(self.read(agent="sub1"), "")
+        self.assertIn("already read", self.read(session="s10"))
 
-    def test_switch(self):
+    def test_off(self):
+        reread.set_mode("on")
         self.assertEqual(self.read(), "")
-        self.assertEqual(reread.set_enabled(False), "re-read guard: off")
+        self.assertEqual(reread.set_mode("off").splitlines()[0], "re-read guard: off")
         self.assertEqual(self.read(), "")  # would be a repeat, but the guard is off
-        self.assertEqual(reread.set_enabled(True), "re-read guard: on")
+        self.assertEqual(len(self.outcomes()), 1)  # and nothing is logged
+        reread.set_mode("on")
         self.assertIn("already read", self.read())
 
     def test_ignores_other_tools_and_missing_files(self):

@@ -7,7 +7,7 @@ scripts, and agent hooks.
   agent-history hook session-start    Claude Code SessionStart hook (reads JSON on stdin)
   agent-history hook pre-compact      PreCompact hook: checkpoint the session before compaction
   agent-history hook pre-tool-use     PreToolUse hook: stop re-reading an unchanged file
-  agent-history reread-guard on|off   switch that hook on or off
+  agent-history reread-guard observe|on|off   log repeats only (default), block them, or do nothing
   agent-history report                write the HTML history report
   agent-history token-report          where the tokens went (cache, idle gaps, compactions)
   agent-history --help                list every command
@@ -42,10 +42,12 @@ def _pre_compact_hook(args: argparse.Namespace) -> int:
 
     payload = _read_payload()
     transcript, session_id = payload.get("transcript_path"), payload.get("session_id")
-    if not transcript or not session_id:
+    if not session_id:
         return 0
     try:
         reread.reset(str(session_id))  # compaction drops earlier reads from context
+        if not transcript:
+            return 0
         compaction.write_checkpoint(Path(transcript), str(session_id), args.source, str(payload.get("trigger") or ""))
     except Exception as exc:  # a broken checkpoint must never block compaction
         print(f"agent-history: compaction checkpoint skipped: {exc}", file=sys.stderr)
@@ -183,8 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--days-back", type=int, default=60)
     s.add_argument("--project")
 
-    p = sub.add_parser("reread-guard", help="turn the re-read guard hook on or off")
-    p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
+    p = sub.add_parser("reread-guard", help="re-read guard hook: observe (log only), on (block repeats) or off")
+    p.add_argument("state", nargs="?", choices=["observe", "on", "off", "status"], default="status")
 
     p = sub.add_parser("hook", help="agent hook entry points")
     hook_sub = p.add_subparsers(dest="hook")
@@ -217,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     if command == "reread-guard":
         from . import reread
 
-        print(reread.status() if args.state == "status" else reread.set_enabled(args.state == "on"))
+        print(reread.status() if args.state == "status" else reread.set_mode(args.state))
         return 0
 
     from . import server
