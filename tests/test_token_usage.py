@@ -111,7 +111,8 @@ class TokenUsageTests(unittest.TestCase):
         finally:
             index.close()
         self.assertIn("4 model calls in 2 sessions", report)
-        self.assertIn("- claude: 1 gaps, 900 tokens written", report)  # 5m25s between the two calls
+        self.assertIn("- claude: 1 gaps, cache lost after 1, 900 tokens written", report)  # 5m25s between the two calls
+        self.assertRegex(report, r"claude main\s+30\.2k\s+7%\s+4%\s+10%\s+7%\s+73%")  # price-weighted shares
         self.assertIn("- claude: 1 compactions, median 210.0k → median 22.0k", report)
         self.assertRegex(report, r"Read\s+1\s+1\.2k\s+0\n")  # compacted before any later call
 
