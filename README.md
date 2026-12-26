@@ -245,7 +245,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 
 - History is read-only. Agent transcripts and databases are never modified; SQLite stores are opened in read-only mode.
 - There are no network or model calls.
-- Every tool output passes through secret redaction: API keys, GitHub, Slack and AWS tokens, JWTs, bearer tokens, private keys, `password=` pairs and URL credentials. Set `AGENT_HISTORY_REDACT=0` to disable it.
+- Every tool output passes through secret redaction: API keys, GitHub, Slack and AWS tokens, JWTs, bearer tokens, private keys, labelled passwords (`password=`, `DB_PASSWORD=`, `sshpass -p`), URL credentials and pasted logins shaped like `word@1234`. It works by pattern, so a password with no label and an unusual shape can still get through. Set `AGENT_HISTORY_REDACT=0` to disable it.
 - Writes are opt-in. `install_skill`, `sync_memory` and `save_checkpoint(apply=true)` show a dry run or diff first and write only with `apply=true`. Project-scope writes land in your repository, so review them before committing.
 - Credentials files such as `~/.codex/auth.json` are never read.
 - The derived index and compaction checkpoints contain message excerpts, so treat `~/.agent-history-mcp/` like your history directories.
