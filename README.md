@@ -2,7 +2,7 @@
 
 Local memory, handoff, analytics and skill mining across your coding agents.
 
-`agent-history-mcp` is a local MCP server and CLI that reads the session history of **Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, **OpenCode** and **Cursor**. It indexes everything into one local graph, then lets any of those agents:
+`agent-history-mcp` is a local MCP server and CLI that reads the session history of **Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, **OpenCode** and **Cursor**. It indexes everything into one local SQLite database, then lets any of those agents:
 
 - **search** what was solved before, in any agent
 - **pick up where another agent stopped** in the same repository (handoff briefs and checkpoints)
@@ -62,7 +62,7 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 
 | Area | Tool | What it does |
 |------|------|--------------|
-| Search | `search_history` | Word search across every agent, best-matching message first; falls back to fuzzy matching when no word is found. Optional `project` filter. |
+| Search | `search_history` | Word search across every agent. A session needs only some of the words; rare words count most. Falls back to fuzzy matching when no word is found. Optional `project` filter. |
 | | `search_graph` | Relationship search over extracted commands, paths, APIs, errors and topics. |
 | | `list_sessions`, `get_session` | Browse sessions; `include_tools=true` interleaves commands, edits and errors. |
 | Context bridge | `handoff_brief` | Where the latest sessions in a repo stopped: goal, open todos, files touched, command outcomes, unresolved errors, dead ends, latest checkpoint, live git state. |
@@ -89,6 +89,8 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 The `agent-history` command exposes the same features:
 
 ```bash
+agent-history search "redis timeout" --project .   # search past sessions
+agent-history sessions --source codex -n 10  # list recent sessions
 agent-history handoff --project .            # brief for this repo
 agent-history checkpoint "Paused: waiting on API keys"
 agent-history analyze --days-back 7 --group-by source
@@ -105,6 +107,7 @@ agent-history hook pre-compact               # PreCompact hook (--source codex f
 agent-history hook session-start             # SessionStart hook: handoff, or the checkpoint after compaction
 agent-history hook pre-tool-use              # PreToolUse hook (matcher Read): log, or block, re-reads of unchanged files
 agent-history reread-guard                   # its mode and what it has counted (observe / on / off to switch)
+agent-history refresh                        # update the index now (--rebuild to start over)
 agent-history                                # runs the MCP server
 ```
 
@@ -232,6 +235,7 @@ source adapters (claude, codex, gemini, opencode, cursor)
     -> search · handoff · memory sync · analytics · workflow mining · skill health
 ```
 
+- **Search** answers from the last finished index, so it does not wait for a refresh. A background process adds anything newer. Messages from the last minute or so can be missing, and the output says how old the index is.
 - **Workflow mining** turns each session into an action skeleton: shell commands normalized to `git commit`, `npm run build` and so on, edits by file type, MCP calls and skills, with read-only noise removed. It counts contiguous step sequences shared across sessions, drops patterns that appear almost everywhere, and keeps only the longest pattern that covers a given set of sessions. Patterns seen in several projects are marked `global`.
 - **Skill overlap** compares a candidate's key terms with installed skills' names, descriptions and bodies, so you update an existing skill instead of adding a near-duplicate.
 - **Skill health** detects use through the Skill tool, `/slash-commands` and reads of `…/skills/<name>/SKILL.md`. It finds missed triggers by matching the installed workflow's steps, or the skill's name, against later sessions.
@@ -239,16 +243,17 @@ source adapters (claude, codex, gemini, opencode, cursor)
 - **Handoff** summarizes events. It does not summarize with a model, so a brief costs a few hundred tokens and is reproducible.
 - **Memory sync** only edits the text between `<!-- agent-history:begin -->` and `<!-- agent-history:end -->`.
 
-The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to rebuild it.
+The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to rebuild it. After upgrading, restart your agents: a server that is already running keeps the old code.
 
 ## Security and privacy
 
 - History is read-only. Agent transcripts and databases are never modified; SQLite stores are opened in read-only mode.
 - There are no network or model calls.
-- Every tool output passes through secret redaction: API keys, GitHub, Slack and AWS tokens, JWTs, bearer tokens, private keys, `password=` pairs and URL credentials. Set `AGENT_HISTORY_REDACT=0` to disable it.
+- Every tool output passes through secret redaction: API keys, GitHub, Slack and AWS tokens, JWTs, bearer tokens, private keys, labelled passwords (`password=`, `DB_PASSWORD=`, `sshpass -p`), URL credentials and pasted logins shaped like `word@1234`. Set `AGENT_HISTORY_REDACT=0` to disable it.
+- Redaction works by pattern, so a password with no label and an unusual shape can still get through. It can also hide harmless code such as `secret = some_function(`.
 - Writes are opt-in. `install_skill`, `sync_memory` and `save_checkpoint(apply=true)` show a dry run or diff first and write only with `apply=true`. Project-scope writes land in your repository, so review them before committing.
 - Credentials files such as `~/.codex/auth.json` are never read.
-- The derived index and compaction checkpoints contain message excerpts, so treat `~/.agent-history-mcp/` like your history directories.
+- Redaction applies to what the tools show. The index on disk can still hold unmasked secrets from your messages, so treat `~/.agent-history-mcp/` like your history directories.
 
 ## Limitations
 
@@ -264,59 +269,24 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the landscape research and planned wo
 
 ## Benchmarks
 
-Run the local benchmark:
+Measured on one Windows laptop against its own history (579 sessions, 7.2 GB index). Treat these as a guide, not a general claim. Search times are for a server that is already running; the first search after a start can take about a second.
+
+| `search_history` | Before December 2026 | Now |
+|---|---|---|
+| Right session in the first five (160 searches with a known answer) | 21.2% | 70.6% |
+| Same, with a `project` filter | 49.4% | 82.5% |
+| Time per search | 3.3–4.8 s (3 runs) | 0.08 s median, 0.18 s slowest (20 runs) |
+
+Mixing graph results into the new word search lowered the first figure from 70.6% to 60.0%, so `search_history` no longer uses the graph. `search_graph` still does.
+
+Two scripts let you measure on your own history:
 
 ```bash
-python benchmarks/benchmark_retrieval.py
+python benchmarks/benchmark_retrieval.py    # indexing, refresh and query times
+python benchmarks/replay_handoff.py         # finds interrupted work that could test handoffs (free)
 ```
 
-The benchmark compares:
-
-- full JSONL parsing
-- FTS query (the text index is stored in the database and updated with it)
-- cold graph index build
-- warm graph refresh with unchanged files
-- graph search query time
-- graph-only candidate expansion versus FTS results
-- skill suggestion time
-
-### Local Benchmark Results (v0.3, Codex + Claude only)
-
-These numbers were measured on one local Windows laptop against its saved Codex/Claude histories. They are useful as a directional signal, not a universal performance claim.
-
-- Corpus: 43 sessions, 2,434 parsed messages, 2,741,934 message characters
-- History files seen: 48
-- Query repeat count: 5
-- Max results per query: 5
-
-| Operation | Mean / elapsed time | Notes |
-|-----------|---------------------|-------|
-| Parse JSONL sessions | 676.1 ms | Full parser pass over Codex and Claude history |
-| Build in-memory FTS index | 28.5 ms | SQLite FTS5 over parsed messages |
-| Cold graph index build | 15,958.6 ms | One-time derived graph build for 43 indexed sessions |
-| Warm graph refresh | 20.7 ms | Unchanged files checked by metadata; no JSONL reparse |
-| Raw JSONL + FTS rebuild + search | 1,324.1 ms | Mean over 3 representative cold queries |
-| Skill suggestion pass | 7,376.1 ms | Returned 5 candidates |
-
-| Query | FTS query ms | Graph query ms | FTS hits | Graph hits | Graph-only hits |
-|-------|--------------|----------------|----------|------------|-----------------|
-| `history search graph` | 0.53 | 3.23 | 5 | 5 | 4 |
-| `git push` | 0.73 | 22.35 | 5 | 5 | 4 |
-| `permission denied` | 0.35 | 12.06 | 5 | 5 | 1 |
-| `pytest fixture` | 0.46 | 0.32 | 0 | 0 | 0 |
-| `redis migration timeout` | 0.32 | 22.85 | 2 | 5 | 3 |
-| `azure deployment` | 0.15 | 0.24 | 3 | 0 | 0 |
-| `CUDA illegal address` | 0.31 | 18.13 | 4 | 5 | 4 |
-
-Across these benchmark queries, FTS returned 24 query-result sessions and graph search returned 25. The graph layer added 16 graph-only candidate sessions that keyword search did not return for the same query set.
-
-Interpretation:
-
-- The speed win is not that graph query beats an already-hot FTS query. Hot FTS is extremely fast.
-- The practical speed win is warm refresh: repeated MCP calls check unchanged files in about 20 ms instead of reparsing JSONL and rebuilding search state.
-- The retrieval win is candidate expansion: graph search can surface related sessions through extracted relationships even when exact keywords differ.
-- Graph-only hits are additional evidence-backed candidates, not guaranteed correct answers.
-- Later result (579 sessions, 160 searches with a known right answer): the right session was in the first five for 70.6% of searches with word search alone, and 60.0% with graph results mixed in. `search_history` therefore no longer uses the graph; `search_graph` still does.
+`replay_handoff.py --run` replays those cases with `claude -p`. That calls a model and costs money. `--budget` caps each run, not the total; the free command prints the most a full replay could cost.
 
 ## Development
 
@@ -339,17 +309,20 @@ src/agent_history_mcp/
   sources/         claude, codex, gemini, opencode, cursor adapters
   graph.py         incremental SQLite index and graph search
   search.py        FTS5 + fuzzy keyword search and formatting
+  parsers.py       older Codex/Claude parser names, kept for compatibility
   handoff.py       handoff briefs and checkpoints
   compaction.py    pre-compaction checkpoints and session_recall
+  reread.py        re-read guard: observe, block or off
   memory_sync.py   instruction/memory discovery, drift, rule mining, managed-block sync
   analytics.py     session analytics and HTML report
+  tokens.py        token report: cache hits, idle re-writes, compactions
   analysis.py      per-session scorecards and instruction suggestions
   workflows.py     workflow pattern mining
   skills.py        skill candidates, overlap, SKILL.md drafts, skill health
   skill_store.py   installed-skill discovery, usage detection, installation
   redact.py        secret redaction
 tests/             unittest suites + multi-agent fixtures
-benchmarks/        retrieval benchmark
+benchmarks/        retrieval benchmark and handoff replay
 docs/ROADMAP.md    research notes and next steps
 ```
 
