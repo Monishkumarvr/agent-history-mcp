@@ -470,7 +470,18 @@ class HistoryGraphIndex:
             sql += f" AND kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
         sql += " ORDER BY idx"
-        return [event_from_row(row) for row in self.conn.execute(sql, params).fetchall()]
+        events = [event_from_row(row) for row in self.conn.execute(sql, params).fetchall()]
+        # The table keeps 500 characters and errors usually come last, so failed ones get the longer copy in the word index.
+        state = self.conn.execute("SELECT id FROM fts_state WHERE session_key = ?", (session_key,)).fetchone()
+        for event in events:
+            if state and event.is_error and event.kind == "tool_result":
+                try:
+                    row = self.conn.execute("SELECT text FROM msg_fts WHERE rowid = ?",
+                                            (state[0] * FTS_SLOT + _FTS_OUTPUT + event.idx,)).fetchone()
+                except sqlite3.OperationalError:
+                    break  # no FTS5 in this Python build
+                event.search_text = row[0] if row else ""
+        return events
 
     def calls_for(self, session_key: str) -> list[sqlite3.Row]:
         """Per-API-call token usage, in time order."""

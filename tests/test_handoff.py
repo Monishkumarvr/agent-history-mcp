@@ -67,6 +67,25 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("failed 2×", brief)
         self.assertIn("Continue with the first open todo: Fix billing tests", brief)
 
+    def test_only_real_failures_count_as_errors(self):
+        write_claude_session(self.root, "claude-mixed", self.project, [
+            ("user", "Check the release"),
+            ("bash", "pytest -q; grep -c TODO notes.txt", "23 passed in 21.2s [100%]\n0", 1),
+            ("bash", "make build", "<tool_use_error>Blocked: needs approval</tool_use_error>", 1),
+            ("bash", "python load.py", "row ok\n" * 200 + "Traceback (most recent call last):\nKeyError: 'plant'", 1),
+            ("bash", "curl -s localhost:9", "000", 7),
+            ("bash", "npm test", "2 failed, 3 passed", 1),
+            ("bash", "npm test", "5 passed", 0),
+        ], start="2026-05-09T09:00:00Z", title="Release check")
+        self.index.refresh(adapters=all_adapters(self.root))
+        brief = handoff_brief(self.index, self.project, include_git=False)
+        errors = brief.split("**Unresolved errors")[1].split("\n\n")[0]
+        self.assertIn("`python load.py` → KeyError: 'plant'", errors)  # past the 500 characters the events table keeps
+        self.assertIn("`curl -s localhost:9` → exit code 7, no error text found", errors)
+        for fine in ("pytest", "make build", "npm test"):
+            self.assertNotIn(fine, errors)
+        self.assertIn("- exit 1, no error shown: `pytest", brief)
+
     def test_exclude_source_and_session_count(self):
         brief = handoff_brief(self.index, self.project, sessions=2, exclude_source="codex", include_git=False)
         self.assertIn("Repo setup", brief)

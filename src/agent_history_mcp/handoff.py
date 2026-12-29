@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .graph import HistoryGraphIndex
-from .model import Event, agent_home, project_root
+from .model import _SEARCH_TEXT, Event, agent_home, project_root
 from .redact import redact
 
 _DONE_STATUSES = {"completed", "complete", "done", "cancelled", "canceled"}
@@ -38,7 +38,7 @@ class SessionDigest:
     latest_ask: str = ""
     status: str = ""
     files: list[tuple[str, int]] = field(default_factory=list)
-    commands: list[tuple[str, bool, int | None]] = field(default_factory=list)
+    commands: list[tuple[str, str, int | None]] = field(default_factory=list)
     unresolved: list[tuple[str, str]] = field(default_factory=list)
     dead_ends: list[tuple[str, int, bool]] = field(default_factory=list)
     open_todos: list[str] = field(default_factory=list)
@@ -55,10 +55,44 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _first_error_line(text: str) -> str:
-    """First line that says something: Claude Code puts a bare "Exit code N" above the real error."""
-    lines = [line for line in (text or "").splitlines() if line.strip()]
-    return next((line for line in lines if not re.fullmatch(r"Exit code \d+", line.strip())), lines[0] if lines else "")
+# Blocked, refused or interrupted: the command itself never got to fail.
+_NOT_FINISHED = re.compile(
+    r"\s*(?:<tool_use_error>|The server-side auto mode|\[Tool call interrupted|Command aborted before|Tool execution aborted"
+    r"|Permission (?:for this|to use)|This (?:\w+ )?command (?:contains|requires)"
+    r"|The user (?:doesn't want|rejected)|User (?:rejected|denied))", re.IGNORECASE)
+
+# ponytail: a word list tuned on real Claude and OpenCode output; a tool with its own wording for errors needs adding here.
+_ERROR_LINE = re.compile(r"""
+    ^\s*(?:[\w.]+(?:Error|Exception|Exit|Interrupt)(?::|\ \[|$)|(?:sed|grep|tar|awk|curl|ssh|sudo|bash|find|jq):\s)
+    |\b(?:error|fatal|panic|exception|failed|failure)\b(?:\s+\S+)?\s*[:\[(]
+    |(?<!\b0\ )\bfailed\b|\bTraceback\b|FullyQualifiedErrorId|^Node\.js\ v\d|\b[1-9]\d*\s+(?:failed|errors?|failures?)\b|\bnpm\ ERR!|(?-i:\bFAIL(?:ED)?\b|\bCONFLICT\b|\bE[A-Z]{4,}:)
+    |^not\ ok\b|^\#\ fail\ [1-9]|\bexit(?:\ code)?\s*[:=]?\s*[1-9]\d*\b
+    |no\ such\ file|not\ found|not\ recognized|\bcannot\b|\bcan't\b|could\ not|unable\ to
+    |\bdenied\b|connection\ (?:refused|reset|timed|closed)|timed\ out
+    |not\ a\ git\ repository|syntax\ error|usage:|--help'?\ for\ more|not\ logged\ in|hit\ your\ [\w ]*limit|unexpected|invalid|unterminated
+    """, re.IGNORECASE | re.VERBOSE)
+
+
+def _error_line(event: Event) -> str:
+    """The last line that reads like an error: a chain of commands prints its good output first."""
+    lines = [line.strip() for line in (event.search_text or event.text).splitlines()]
+    lines = [line for line in lines if not re.fullmatch(r"Exit code \d+", line)]  # Claude Code's own first line
+    found = [line for line in lines if _ERROR_LINE.search(line)]
+    # PowerShell and Node end with details; the message is above them.
+    return next((line for line in reversed(found) if not line.startswith(("+ ", "Node.js v"))), found[-1] if found else "")
+
+
+def _outcome(event: Event) -> str:
+    """ok | failed | not finished | exit 1, no error shown"""
+    if not event.is_error:
+        return "ok"
+    if _NOT_FINISHED.match(event.text):
+        return "not finished"
+    # grep, diff and others exit with 1 for "nothing found", and a chain reports only its last command.
+    cut = event.search_text and event.meta.get("out_chars", 0) > _SEARCH_TEXT  # the error may be in the lost part
+    if event.exit_code == 1 and not cut and not _error_line(event):
+        return "exit 1, no error shown"
+    return "failed"
 
 
 def _is_prompt_text(text: str) -> bool:
@@ -92,13 +126,16 @@ def digest_session(row, events: list[Event]) -> SessionDigest:
     for event in shell_results:
         latest_by_command[" ".join(event.command.split())] = event
     recent = sorted(latest_by_command.items(), key=lambda item: -item[1].idx)
-    digest.commands = [(cmd, not ev.is_error, ev.exit_code) for cmd, ev in recent]
+    outcomes = {event.idx: _outcome(event) for event in shell_results}
+    digest.commands = [(cmd, outcomes[ev.idx], ev.exit_code) for cmd, ev in recent]
 
+    # An unclear run neither adds an error nor clears an earlier one.
+    shell_results = [e for e in shell_results if outcomes[e.idx] in ("ok", "failed")]
     last_by_sig: dict[str, Event] = {}
     for event in shell_results:
         last_by_sig[event.cmd_sig or event.command] = event
     digest.unresolved = [
-        (ev.command, _first_error_line(ev.text))
+        (ev.command, _error_line(ev) or (f"exit code {ev.exit_code}, no error text found" if ev.exit_code else "no error text found"))
         for ev in sorted(last_by_sig.values(), key=lambda e: -e.idx)
         if ev.is_error
     ]
@@ -239,11 +276,11 @@ def _format_digest(d: SessionDigest, compact: bool, root: str = "") -> list[str]
         lines.append(f"**Files touched:** {shown}{more}")
     if d.commands:
         lines.append("**Recent commands:**")
-        for cmd, ok, code in d.commands[:cmd_limit]:
-            mark = "ok" if ok else f"FAILED{f' (exit {code})' if code not in (None, 0) else ''}"
+        for cmd, outcome, code in d.commands[:cmd_limit]:
+            mark = f"FAILED{f' (exit {code})' if code not in (None, 0) else ''}" if outcome == "failed" else outcome
             lines.append(f"- {mark}: `{_clip(cmd, 140)}`")
     if d.unresolved:
-        lines.append("**Unresolved errors:**")
+        lines.append("**Unresolved errors (no later success seen):**")
         lines.extend(f"- `{_clip(cmd, 120)}` → {_clip(err, 160)}" for cmd, err in d.unresolved[:5])
     if d.dead_ends:
         lines.append("**Dead ends (failed repeatedly; don't retry blindly):**")
