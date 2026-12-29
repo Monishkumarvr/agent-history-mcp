@@ -92,6 +92,7 @@ The `agent-history` command exposes the same features:
 agent-history search "redis timeout" --project .   # search past sessions
 agent-history sessions --source codex -n 10  # list recent sessions
 agent-history handoff --project .            # brief for this repo
+agent-history switch "fleet rollout"         # pick a past session, open a new chat from it (Claude, Codex, OpenCode, Antigravity)
 agent-history checkpoint "Paused: waiting on API keys"
 agent-history analyze --days-back 7 --group-by source
 agent-history report                         # HTML report path
@@ -324,6 +325,7 @@ src/agent_history_mcp/
   search.py        FTS5 + fuzzy keyword search and formatting
   parsers.py       older Codex/Claude parser names, kept for compatibility
   handoff.py       handoff briefs and checkpoints
+  switch.py        pick a past session and open a new chat from it
   compaction.py    pre-compaction checkpoints and session_recall
   reread.py        re-read guard: observe, block or off
   memory_sync.py   instruction/memory discovery, drift, rule mining, managed-block sync

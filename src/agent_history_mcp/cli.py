@@ -4,6 +4,7 @@ scripts, and agent hooks.
 
   agent-history                       run the MCP server (stdio)
   agent-history handoff [--project .] print a cross-agent handoff brief
+  agent-history switch "fleet rollout" pick a past session and open a new chat from it, in any agent
   agent-history hook session-start    Claude Code SessionStart hook (reads JSON on stdin)
   agent-history hook pre-compact      PreCompact hook: checkpoint the session before compaction
   agent-history hook pre-tool-use     PreToolUse hook: stop re-reading an unchanged file
@@ -31,6 +32,11 @@ def _read_payload() -> dict:
     except ValueError:
         payload = {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _utf8_stdout() -> None:
+    if hasattr(sys.stdout, "reconfigure"):  # piped on Windows, stdout is cp1252 and can't print → or emoji in titles
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def _emit_context(context: str) -> None:
@@ -113,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sources", default="all")
     p.add_argument("--project")
     p.add_argument("-n", "--max-results", type=int, default=5)
+
+    p = sub.add_parser("switch", help="pick a past session and open a new chat from it, in any agent")
+    p.add_argument("query")
+    p.add_argument("--to", choices=["claude", "codex", "opencode", "antigravity"], help="agent to open (default: ask)")
+    p.add_argument("--sources", default="all")
+    p.add_argument("--project")
+    p.add_argument("--print", action="store_true", dest="print_only", help="print the opening message, open nothing")
 
     p = sub.add_parser("sessions", help="list sessions")
     p.add_argument("--source", default="all")
@@ -227,6 +240,20 @@ def main(argv: list[str] | None = None) -> int:
     if command == "serve":
         server.run()
         return 0
+    if command == "switch":
+        from . import switch
+        from .search import search_smart
+
+        _utf8_stdout()
+        valid = server.resolve_sources(_sources(args.sources))
+        if not valid:
+            print(f"Invalid sources. Use {server.SOURCES_HELP}.")
+            return 2
+        note = server._refresh_in_background()
+        index = server._get_graph_index()
+        if note:
+            print(note.strip().split(". ")[0].lstrip("(") + ".")
+        return switch.run(index, lambda q: search_smart(index, q, valid, 5, args.project), args.query, args.to, args.print_only)
     if command == "refresh":
         out = server.redact(server._refresh_report(args.rebuild, wait=not args.no_wait))
     elif command == "search":
@@ -270,8 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.print_help()
         return 2
-    if hasattr(sys.stdout, "reconfigure"):  # piped on Windows, stdout is cp1252 and can't print → or emoji in titles
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _utf8_stdout()
     print(out)
     return 0
 
