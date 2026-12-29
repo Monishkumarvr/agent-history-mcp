@@ -242,6 +242,7 @@ source adapters (claude, codex, gemini, opencode, cursor)
 - **Skill health** detects use through the Skill tool, `/slash-commands` and reads of `…/skills/<name>/SKILL.md`. It finds missed triggers by matching the installed workflow's steps, or the skill's name, against later sessions.
 - **Compaction checkpoints** are built from the transcript, not by a model, in about 2 s for a 100 MB session. `session_recall` reads the transcript file directly, so it also sees the session that is still running.
 - **Handoff** summarizes events. It does not summarize with a model, so a brief costs a few hundred tokens and is reproducible.
+- **Command outcomes in a brief** are `ok`, `FAILED`, `not finished` (blocked, refused or interrupted) or `exit 1, no error shown`. Exit code 1 counts as a failure only when the output has a line that reads like an error, because `grep` and others also return 1 for "nothing found". The error shown is the last such line. An error stays listed until the same kind of command succeeds later.
 - **Memory sync** only edits the text between `<!-- agent-history:begin -->` and `<!-- agent-history:end -->`.
 
 The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to rebuild it. After upgrading, restart your agents: a server that is already running keeps the old code.
@@ -266,6 +267,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 - `search_history` covers the first 8,000 characters of each command output, and not the commands themselves: adding them made results worse. The first refresh after upgrading reads every session again to add the output; searches keep answering from the old index meanwhile.
 - `session_recall` searches messages, commands and full tool outputs, but not the file text an agent passed to a write or edit tool. It re-reads the transcript on every call.
 - Compaction checkpoints need the agent's hooks: Claude Code, or Codex 0.150 and later. Gemini CLI, Cursor and OpenCode are not covered.
+- Briefs recognise errors with a word list, so an unusual message can be missed; that command then shows as `exit 1, no error shown`. A failure fixed by running a different command stays listed as unresolved.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the landscape research and planned work.
 
