@@ -114,6 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--no-wait", action="store_true", help="exit at once if another process is already refreshing")
 
+    sub.add_parser("compact", help="shrink the index file: drop the graph older versions built and give unused space back")
+
     p = sub.add_parser("search", help="search past sessions")
     p.add_argument("query")
     p.add_argument("--sources", default="all")
@@ -256,6 +258,11 @@ def main(argv: list[str] | None = None) -> int:
         return switch.run(index, lambda q: search_smart(index, q, valid, 5, args.project), args.query, args.to, args.print_only)
     if command == "refresh":
         out = server.redact(server._refresh_report(args.rebuild, wait=not args.no_wait))
+    elif command == "compact":
+        index = server._get_graph_index()
+        before = index.db_path.stat().st_size
+        index.compact()
+        out = f"{index.db_path}: {before / 1e9:.2f} GB -> {index.db_path.stat().st_size / 1e9:.2f} GB"
     elif command == "search":
         out = server.search_history(args.query, _sources(args.sources), args.max_results, args.project)
     elif command == "sessions":
@@ -283,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         out = tokens.token_report(server._get_graph_index(), valid, root, args.days_back or None, args.top)
     elif command == "skills":
         if args.skills_cmd == "suggest":
-            out = server.suggest_skills(_sources(args.sources), args.max_candidates, args.min_sessions, args.days_back, True, args.project)
+            out = server.suggest_skills(_sources(args.sources), args.max_candidates, args.min_sessions, args.days_back, args.project)
         elif args.skills_cmd == "draft":
             out = server.draft_skill(args.candidate_id)
         elif args.skills_cmd == "install":

@@ -5,7 +5,7 @@ The benchmark is intentionally local and reproducible:
 - no network calls
 - no model calls
 - uses real Codex/Claude history paths unless overridden
-- uses a temporary SQLite graph DB unless --db-path is provided
+- uses a temporary SQLite index unless --db-path is provided
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from agent_history_mcp.skills import suggest_skill_candidates  # noqa: E402
 
 
 DEFAULT_QUERIES = [
-    "history search graph",
+    "history search index",
     "git push",
     "permission denied",
     "pytest fixture",
@@ -44,11 +44,8 @@ DEFAULT_QUERIES = [
 @dataclass
 class QueryResult:
     query: str
-    fts_ms: float
-    graph_ms: float
-    fts_hits: int
-    graph_hits: int
-    graph_only_hits: int
+    search_ms: float
+    search_hits: int
 
 
 def _ms(seconds: float) -> float:
@@ -70,10 +67,6 @@ def _load_sessions(codex_path: Path, claude_path: Path) -> list[dict]:
 
 def _mean(values: list[float]) -> float:
     return statistics.mean(values) if values else 0.0
-
-
-def _session_ids(hits) -> set[tuple[str, str]]:
-    return {(hit.source, hit.session_id) for hit in hits}
 
 
 def run_benchmark(args: argparse.Namespace) -> str:
@@ -100,39 +93,28 @@ def run_benchmark(args: argparse.Namespace) -> str:
 
         index = HistoryGraphIndex(db_path)
         try:
-            graph_cold_start = _now()
+            cold_start = _now()
             stats = index.refresh(codex_path if codex_path.is_dir() else None, claude_path if claude_path.is_dir() else None)
-            graph_cold_ms = _ms(_now() - graph_cold_start)
+            cold_ms = _ms(_now() - cold_start)
 
-            graph_warm_start = _now()
+            warm_start = _now()
             warm_stats = index.refresh(codex_path if codex_path.is_dir() else None, claude_path if claude_path.is_dir() else None)
-            graph_warm_refresh_ms = _ms(_now() - graph_warm_start)
+            warm_refresh_ms = _ms(_now() - warm_start)
 
             query_results: list[QueryResult] = []
             for query in queries:
-                fts_times = []
-                graph_times = []
-                fts_hits = []
-                graph_hits = []
+                search_times = []
+                search_hits = []
 
                 for _ in range(args.repeat):
-                    fts_start = _now()
-                    fts_hits = search_smart(index, query, ["codex", "claude"], args.max_results)
-                    fts_times.append(_ms(_now() - fts_start))
+                    search_start = _now()
+                    search_hits = search_smart(index, query, ["codex", "claude"], args.max_results)
+                    search_times.append(_ms(_now() - search_start))
 
-                    graph_start = _now()
-                    graph_hits = index.search(query, ["codex", "claude"], args.max_results)
-                    graph_times.append(_ms(_now() - graph_start))
-
-                fts_ids = _session_ids(fts_hits)
-                graph_ids = _session_ids(graph_hits)
                 query_results.append(QueryResult(
                     query=query,
-                    fts_ms=_mean(fts_times),
-                    graph_ms=_mean(graph_times),
-                    fts_hits=len(fts_ids),
-                    graph_hits=len(graph_ids),
-                    graph_only_hits=len(graph_ids - fts_ids),
+                    search_ms=_mean(search_times),
+                    search_hits=len({(hit.source, hit.session_id) for hit in search_hits}),
                 ))
 
             skill_start = _now()
@@ -153,8 +135,8 @@ def run_benchmark(args: argparse.Namespace) -> str:
             messages=messages,
             chars=chars,
             load_ms=load_ms,
-            graph_cold_ms=graph_cold_ms,
-            graph_warm_refresh_ms=graph_warm_refresh_ms,
+            cold_ms=cold_ms,
+            warm_refresh_ms=warm_refresh_ms,
             stats=stats.as_dict(),
             warm_stats=warm_stats.as_dict(),
             query_results=query_results,
@@ -178,8 +160,8 @@ def _format_markdown(
     messages: int,
     chars: int,
     load_ms: float,
-    graph_cold_ms: float,
-    graph_warm_refresh_ms: float,
+    cold_ms: float,
+    warm_refresh_ms: float,
     stats: dict,
     warm_stats: dict,
     query_results: list[QueryResult],
@@ -190,14 +172,10 @@ def _format_markdown(
     repeat: int,
     max_results: int,
 ) -> str:
-    graph_only = sum(result.graph_only_hits for result in query_results)
-    fts_total = sum(result.fts_hits for result in query_results)
-    graph_total = sum(result.graph_hits for result in query_results)
-
     lines = [
         "## Local Benchmark Results",
         "",
-        "Benchmarks are local-machine measurements, not universal claims. They use the saved Codex/Claude JSONL history on the test machine and a temporary graph database.",
+        "Benchmarks are local-machine measurements, not universal claims. They use the saved Codex/Claude JSONL history on the test machine and a temporary index.",
         "",
         f"- Corpus: {sessions} sessions, {messages} parsed messages, {chars:,} message characters",
         f"- Codex path: `{codex_path}`",
@@ -207,29 +185,24 @@ def _format_markdown(
         "| Operation | Mean / elapsed time | Notes |",
         "|-----------|---------------------|-------|",
         f"| Parse JSONL sessions | {load_ms:.1f} ms | Full parser pass over both history sources |",
-        f"| Cold index build (graph + FTS5) | {graph_cold_ms:.1f} ms | Files seen: {stats['files_seen']}; sessions indexed: {stats['sessions_indexed']} |",
-        f"| Warm graph refresh | {graph_warm_refresh_ms:.1f} ms | Unchanged files: {warm_stats['files_unchanged']}; no JSONL reparse |",
+        f"| Cold index build | {cold_ms:.1f} ms | Files seen: {stats['files_seen']}; sessions indexed: {stats['sessions_indexed']} |",
+        f"| Warm refresh | {warm_refresh_ms:.1f} ms | Unchanged files: {warm_stats['files_unchanged']}; no JSONL reparse |",
         f"| Skill suggestion pass | {skill_ms:.1f} ms | Returned {skill_candidates} candidates |",
         f"| Session scorecard pass | {analysis_ms:.1f} ms | Scored {scorecards} recent sessions |",
         "",
-        "| Query | FTS query ms | Graph query ms | FTS hits | Graph hits | Graph-only hits |",
-        "|-------|--------------|----------------|----------|------------|-----------------|",
+        "| Query | Search ms | Sessions found |",
+        "|-------|-----------|----------------|",
     ]
 
     for result in query_results:
         lines.append(
-            f"| `{result.query}` | {result.fts_ms:.2f} | {result.graph_ms:.2f} | "
-            f"{result.fts_hits} | {result.graph_hits} | {result.graph_only_hits} |"
+            f"| `{result.query}` | {result.search_ms:.2f} | {result.search_hits} |"
         )
 
     lines.extend([
         "",
-        f"Across these queries, FTS returned {fts_total} unique query-result sessions and graph search returned {graph_total}. "
-        f"The graph layer added {graph_only} graph-only candidate sessions that keyword search did not return for the same query set.",
-        "",
         "Interpretation:",
-        "- Warm graph refresh is the main speed win for repeated MCP calls: unchanged history files are checked by metadata instead of reparsed.",
-        "- Graph-only hits are retrieval expansion, not guaranteed correctness. They should be treated as additional candidates with evidence.",
+        "- Warm refresh is the main speed win for repeated MCP calls: unchanged history files are checked by metadata instead of reparsed.",
         "- Exact numbers depend on disk speed, Python version, SQLite build, corpus size, and query mix.",
     ])
     return "\n".join(lines)

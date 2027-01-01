@@ -198,7 +198,6 @@ class SearchFreshnessTests(unittest.TestCase):
         env = {"AGENT_HISTORY_GRAPH_DB": str(self.db), "CODEX_PATH": str(self.codex), "AGENT_HISTORY_SOURCES": "codex",
                "PYTHONPATH": str(Path(server.__file__).resolve().parents[1])}
         with mock.patch.dict(os.environ, env), \
-                mock.patch.object(HistoryGraphIndex, "search", side_effect=AssertionError("used the graph")), \
                 mock.patch.object(HistoryGraphIndex, "_discover", side_effect=AssertionError("checked every file")), \
                 mock.patch.multiple(server, _graph_index=self.index, _adapters=self.adapters, _refresher=None):
             _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))

@@ -65,7 +65,7 @@ class SourceAdapterTests(unittest.TestCase):
                     results = [e for e in session["events"] if e.kind == "tool_result" and e.canon_tool == "shell"]
                     self.assertEqual([e.is_error for e in results], [True, False])
 
-    def test_graph_indexes_all_sources_incrementally(self):
+    def test_index_covers_all_sources_incrementally(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_all(root)
@@ -84,8 +84,8 @@ class SourceAdapterTests(unittest.TestCase):
                 self.assertTrue(all(row["n_errors"] == 1 for row in rows))
                 self.assertEqual(len(index.load_sessions(["gemini", "cursor"])), 2)
 
-                hits = index.search("pytest tests/test_api.py", ["opencode"], max_results=3)
-                self.assertTrue(hits)
+                hits = index.conn.execute("SELECT DISTINCT source FROM msg_fts").fetchall()
+                self.assertEqual({r[0] for r in hits}, set(first.per_source))
             finally:
                 index.close()
 

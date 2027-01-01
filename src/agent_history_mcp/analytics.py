@@ -4,7 +4,7 @@ Deterministic analytics over indexed sessions from every agent.
 Computes activity, cost (tokens), tool mix, command failure hotspots, file
 churn, friction signals (retry loops, corrections, interrupts, rejected tool
 calls, context compactions) and a directional cross-agent comparison for
-topics that more than one agent worked on.
+projects that more than one agent worked on.
 """
 
 from __future__ import annotations
@@ -150,44 +150,24 @@ def analyze(
         command_failures=failures,
         failure_examples=failure_examples,
         files=files,
-        comparison=_cross_agent_comparison(index, stats),
+        comparison=_cross_agent_comparison(stats),
     )
 
 
-def _cross_agent_comparison(index: HistoryGraphIndex, stats: dict[str, SessionStats], limit: int = 5) -> list[dict]:
-    from .skills import _is_candidate_seed  # shared noise filter for extracted terms
-
-    if len({s.source for s in stats.values()}) < 2:
-        return []
-    keys = list(stats)
-    by_term: dict[tuple[str, str, str], set[str]] = defaultdict(set)
-    for chunk_start in range(0, len(keys), 500):
-        chunk = keys[chunk_start:chunk_start + 500]
-        rows = index.conn.execute(
-            f"""
-            SELECT st.session_key, n.node_key, n.kind, n.value
-            FROM session_terms st JOIN nodes n ON n.node_key = st.term_key
-            WHERE st.session_key IN ({','.join('?' for _ in chunk)}) AND n.kind IN ('command', 'api', 'error', 'topic')
-            """,
-            chunk,
-        ).fetchall()
-        for row in rows:
-            by_term[(row["node_key"], row["kind"], row["value"])].add(row["session_key"])
+def _cross_agent_comparison(stats: dict[str, SessionStats], limit: int = 5) -> list[dict]:
+    by_project: dict[str, list[SessionStats]] = defaultdict(list)
+    for session in stats.values():
+        if session.project:
+            by_project[session.project].append(session)
 
     results = []
-    seen_groups: set[frozenset[str]] = set()
-    ranked = sorted(by_term.items(), key=lambda kv: (-len(kv[1]), {"error": 0, "command": 1, "api": 2}.get(kv[0][1], 3), kv[0][2]))
-    for (term_key, kind, value), session_keys in ranked:
-        sources = {stats[k].source for k in session_keys}
-        if len(sources) < 2 or len(session_keys) < 3 or not _is_candidate_seed(kind, value, term_key):
+    for project, sessions in by_project.items():
+        sources = sorted({s.source for s in sessions})
+        if len(sources) < 2 or len(sessions) < 3:
             continue
-        group = frozenset(session_keys)
-        if group in seen_groups:
-            continue  # the same sessions under another term add nothing
-        seen_groups.add(group)
         per_source = {}
-        for source in sorted(sources):
-            group = [stats[k] for k in session_keys if stats[k].source == source]
+        for source in sources:
+            group = [s for s in sessions if s.source == source]
             per_source[source] = {
                 "sessions": len(group),
                 "turns": statistics.median(s.n_user for s in group),
@@ -195,8 +175,8 @@ def _cross_agent_comparison(index: HistoryGraphIndex, stats: dict[str, SessionSt
                 "errors": statistics.median(s.errors for s in group),
                 "tokens": statistics.median(s.input_tokens + s.output_tokens for s in group),
             }
-        results.append({"term": f"{kind}:{value}", "sessions": len(session_keys), "per_source": per_source})
-    results.sort(key=lambda r: (-r["sessions"], r["term"]))
+        results.append({"project": project, "sessions": len(sessions), "per_source": per_source})
+    results.sort(key=lambda r: (-r["sessions"], r["project"]))
     return results[:limit]
 
 
@@ -309,7 +289,7 @@ def format_analysis(analysis: Analysis, group_by: str = "project", top: int = 8)
                 f"{src}: {d['sessions']} sess, {d['turns']:.0f} turns, {d['tool_calls']:.0f} tools, {d['errors']:.0f} err, {_fmt_tokens(d['tokens'])} tok"
                 for src, d in item["per_source"].items()
             )
-            lines.append(f"- {item['term']}: {per}")
+            lines.append(f"- {item['project']}: {per}")
     return "\n".join(lines)
 
 
@@ -424,11 +404,11 @@ def render_html(analysis: Analysis, sections: list[tuple[str, list[tuple[str, st
         rows = []
         for item in analysis.comparison:
             for source, d in item["per_source"].items():
-                rows.append(f"<tr><td><code>{_esc(item['term'])}</code></td><td>{_esc(source)}</td><td class='num'>{d['sessions']}</td>"
+                rows.append(f"<tr><td><code>{_esc(item['project'])}</code></td><td>{_esc(source)}</td><td class='num'>{d['sessions']}</td>"
                             f"<td class='num'>{d['turns']:.0f}</td><td class='num'>{d['tool_calls']:.0f}</td>"
                             f"<td class='num'>{d['errors']:.0f}</td><td class='num'>{_fmt_tokens(d['tokens'])}</td></tr>")
-        parts.append("<h2>Same topic, different agents</h2><p class='muted'>Median per session. Directional only: tasks are not controlled.</p>"
-                     "<div class='wrap'><table><tr><th>Topic</th><th>Agent</th><th class='num'>Sessions</th><th class='num'>Turns</th>"
+        parts.append("<h2>Same project, different agents</h2><p class='muted'>Median per session. Directional only: tasks are not controlled.</p>"
+                     "<div class='wrap'><table><tr><th>Project</th><th>Agent</th><th class='num'>Sessions</th><th class='num'>Turns</th>"
                      "<th class='num'>Tool calls</th><th class='num'>Errors</th><th class='num'>Tokens</th></tr>" + "".join(rows) + "</table></div>")
 
     for title, items in sections or []:

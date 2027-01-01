@@ -63,7 +63,6 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 | Area | Tool | What it does |
 |------|------|--------------|
 | Search | `search_history` | Word search over messages and command output, across every agent. A session needs only some of the words; rare words count most. A match in command output is shown with the result. Falls back to fuzzy matching when no word is found. Optional `project` filter. |
-| | `search_graph` | Relationship search over extracted commands, paths, APIs, errors and topics. |
 | | `list_sessions`, `get_session` | Browse sessions; `include_tools=true` interleaves commands, edits and errors. |
 | Context bridge | `handoff_brief` | Where the latest sessions in a repo stopped: goal, open todos, files touched, command outcomes, unresolved errors, dead ends, latest checkpoint, live git state. |
 | | `session_recall` | Exact text from one Claude or Codex session, including what context compaction summarized away: search it with `query`, or read one item in full: message `[mN]` with `message=N`, tool output `[eN]` with `event=N`. |
@@ -78,7 +77,7 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 | | `compare_sessions` | Compares two scorecards to see whether a workflow improved. |
 | | `find_friction_patterns` | Friction that recurs across sessions: repeated file reads, failing commands, correction loops, vague openers, tool-call explosions. |
 | | `suggest_instruction_updates` | Candidate CLAUDE.md / AGENTS.md rules derived from that friction, with session evidence. Read-only. |
-| Skills | `suggest_skills` | Repeated multi-step workflows plus topic clusters, checked against installed skills (create / update / skip). |
+| Skills | `suggest_skills` | Repeated multi-step workflows, checked against installed skills (create / update / skip). |
 | | `draft_skill` | Deterministic Agent Skills `SKILL.md` with real example commands, failure modes and evidence. |
 | | `install_skill` | Installs to `~/.claude/skills` and `~/.agents/skills` (or project scope). Dry run unless `apply=true`; never overwrites unless `overwrite=true`. |
 | | `skill_health` | Per-agent usage, missed triggers, outcome proxies and drift for installed skills, with a keep / revise / update / retire call. |
@@ -232,7 +231,7 @@ source adapters (claude, codex, gemini, opencode, cursor)
     -> one event model: messages, tool calls/results, commands, paths, exit codes,
        todos, skills, user signals (corrections, interrupts, rejections), cwd, tokens
     -> incremental SQLite index (unchanged units are skipped by change token)
-       sessions · messages · events · graph nodes/edges · installed_skills
+       sessions · messages · events · word index · installed_skills
     -> search · handoff · memory sync · analytics · workflow mining · skill health
 ```
 
@@ -247,6 +246,8 @@ source adapters (claude, codex, gemini, opencode, cursor)
 
 The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to read every transcript again. A session stays in the index after its transcript is deleted, and a rebuild keeps it too. A schema version change does not, so keep a copy of the index if those sessions matter to you. After upgrading, restart your agents: a server that is already running keeps the old code.
 
+Versions before January 2027 also built a knowledge graph in the index, which took up most of the file. Nothing reads it now. After every agent has been restarted, run `agent-history compact` once to drop it and give the unused space back to the disk. Sessions are not touched. It needs free disk space of up to about twice the size of the data that stays.
+
 ## Security and privacy
 
 - History is read-only. Agent transcripts and databases are never modified; SQLite stores are opened in read-only mode.
@@ -260,7 +261,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 ## Limitations
 
 - The Cursor and OpenCode formats are undocumented or change between versions. Their parsers degrade to skipping, with a note in `refresh_history_index`.
-- Extraction is deterministic, so topics can be noisy. Skill candidates and rule candidates are suggestions to review.
+- Skill candidates and rule candidates come from fixed rules, not a model. Treat them as suggestions to review.
 - Cross-agent comparisons and skill outcome numbers are directional, not controlled experiments.
 - Session scorecards are rule-based heuristics, not a measure of final code quality.
 - The first index build over a large history can take a while. Later refreshes only parse changed units.
@@ -281,7 +282,7 @@ Measured on one Windows laptop against its own history (579 sessions, 7.2 GB ind
 | Same, with a `project` filter | 49.4% | 82.5% |
 | Time per search | 3.3–4.8 s (3 runs) | 0.08 s median, 0.18 s slowest (20 runs) |
 
-Mixing graph results into the new word search lowered the first figure from 70.6% to 60.0%, so `search_history` no longer uses the graph. `search_graph` still does.
+Mixing graph results into the new word search lowered the first figure from 70.6% to 60.0%, so the graph, and the `search_graph` tool built on it, were removed in January 2027.
 
 `search_history` now also searches command output. Compared on a smaller index of 173 sessions, with 86 new questions written and fixed before either version was asked:
 
@@ -323,7 +324,7 @@ src/agent_history_mcp/
   cli.py           agent-history CLI and hooks
   model.py         unified session/event model, canonical tools, command signatures
   sources/         claude, codex, gemini, opencode, cursor adapters
-  graph.py         incremental SQLite index and graph search
+  graph.py         incremental SQLite index
   search.py        FTS5 + fuzzy keyword search and formatting
   parsers.py       older Codex/Claude parser names, kept for compatibility
   handoff.py       handoff briefs and checkpoints

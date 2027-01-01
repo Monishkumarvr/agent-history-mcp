@@ -277,7 +277,7 @@ def run(c, arm, rep, o, files, specs, notes):
     if not os.path.exists(d + "/result.json"):
         if os.path.exists(d): raise SystemExit(f"{d} is half finished; remove it and start again")
         spec = specs.get(str(c["id"])); build(c, d, arm, files, spec, notes[c["id"]][0])
-        names = ("session_recall", "search_history", "handoff_brief", "get_session", "list_sessions", "search_graph")
+        names = ("session_recall", "search_history", "handoff_brief", "get_session", "list_sessions")
         r, _ = claude(d, d + "/work", open(d + "/prompt.txt", encoding="utf-8").read(), o.model, o.budget, "--settings", d + "/settings.json", "--mcp-config", d + "/mcp.json", "--permission-mode", "acceptEdits",
                       "--add-dir", d + "/hist", d + "/mem", *([d + "/plans"] if os.path.isdir(d + "/plans") else []), "--tools", "Read,Grep,Glob,Edit,Write,Bash,ToolSearch", "--allowedTools", "Read", "Grep", "Glob", "Edit", "Write",
                       "Bash(python -m pytest *)", "Bash(cd * && python -m pytest *)", *[f"Bash(git -C * {g} *)" for g in ("show", "log", "diff", "status")], *(["mcp__agent-history__" + n for n in names] if arm == "B" else []))
