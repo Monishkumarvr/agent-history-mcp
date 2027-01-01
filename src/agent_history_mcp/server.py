@@ -5,7 +5,6 @@ Claude Code, Codex CLI, Gemini CLI, OpenCode, and Cursor.
 
 import functools
 import logging
-import os
 import subprocess
 import sys
 import time
@@ -19,7 +18,7 @@ from mcp.types import ToolAnnotations
 
 from . import analysis, analytics, compaction, handoff, memory_sync, skill_store, skills
 from .model import agent_home
-from .graph import DEFAULT_DB_PATH, HistoryGraphIndex, format_graph_hits
+from .graph import HistoryGraphIndex, format_graph_hits
 from .redact import redact
 from .search import format_hits, format_session, search_smart
 from .skills import format_skill_candidates, suggest_skill_candidates
@@ -248,23 +247,15 @@ def refresh_history_index(rebuild: bool = False) -> str:
     """
     Manually refresh the persistent index and wait until it is up to date.
 
-    rebuild=true deletes and recreates the derived graph database. It never
-    modifies any agent's history files.
+    rebuild=true reads every transcript again. Sessions whose transcript no
+    longer exists are kept. It never modifies any agent's history files.
     """
     return _refresh_report(rebuild)
 
 
 def _refresh_report(rebuild: bool = False, wait: bool = True) -> str:
-    global _graph_index
-    if rebuild:
-        if _graph_index is not None:
-            db_path = _graph_index.db_path
-            _graph_index.close()
-            _graph_index = None
-        else:
-            db_path = Path(os.environ.get("AGENT_HISTORY_GRAPH_DB") or DEFAULT_DB_PATH).expanduser()
-        for suffix in ("", "-wal", "-shm"):
-            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    if rebuild:  # never by deleting the database: it can hold the only copy of a session
+        _get_graph_index().reread_all()
 
     stats = _refresh_history_index(wait)
     db_path = _get_graph_index().db_path
@@ -276,7 +267,7 @@ def _refresh_report(rebuild: bool = False, wait: bool = True) -> str:
         f"files_seen     : {stats['files_seen']}",
         f"files_added    : {stats['files_added']}",
         f"files_changed  : {stats['files_changed']}",
-        f"files_removed  : {stats['files_removed']}",
+        f"files_removed  : {stats['files_removed']} (their sessions are kept)",
         f"files_unchanged: {stats['files_unchanged']}",
         f"sessions_indexed: {stats['sessions_indexed']}",
         "indexed by source: " + (", ".join(f"{r['source']}={r['n']}" for r in counts) or "none"),

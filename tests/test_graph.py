@@ -96,7 +96,25 @@ class GraphRefreshTests(unittest.TestCase):
                 session_file.unlink()
                 removed = index.refresh(codex, None)
                 self.assertEqual(removed.files_removed, 1)
-                self.assertFalse(index.search("CUDA kernel illegal address", ["codex"], max_results=3))
+                self.assertTrue(index.search("CUDA kernel illegal address", ["codex"], max_results=3))
+                self.assertEqual(index.refresh(codex, None).files_removed, 0)  # noticed once, then left alone
+
+                # A rebuild reads everything again but must not lose the kept session.
+                other = session_file.with_name("rollout-other.jsonl")
+                _append_jsonl(other, _codex_msg("user", "Rotate the nginx certificate"))
+                index.refresh(codex, None)
+                index.reread_all()
+                self.assertEqual(index.refresh(codex, None).files_changed, 1)
+                self.assertTrue(index.search("CUDA kernel illegal address", ["codex"], max_results=3))
+
+                # The same session turning up in another folder replaces the kept copy.
+                moved = session_file.parent / "moved" / session_file.name
+                moved.parent.mkdir()
+                _append_jsonl(moved, _codex_msg("user", "Only the walrus line is left"))
+                index.refresh(codex, None)
+                self.assertEqual(len(index.session_rows()), 2)
+                self.assertTrue(index.search("walrus", ["codex"], max_results=3))
+                self.assertFalse(index.search("cudaDeviceSynchronize", ["codex"], max_results=3))
             finally:
                 index.close()
 
