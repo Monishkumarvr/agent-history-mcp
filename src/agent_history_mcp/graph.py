@@ -25,7 +25,11 @@ from .sources.codex import CodexAdapter
 
 
 DEFAULT_DB_PATH = agent_home() / "history_graph.sqlite"
+# Raising this drops every table, and sessions whose transcript is gone cannot be read again: migrate those first.
 SCHEMA_VERSION = 4
+# Put before files.source once a transcript is gone. No adapter has such a name, so a refresh leaves the
+# session alone, and so does an older version of this package, which would delete it otherwise.
+GONE = "gone:"
 
 # Graph size knobs. Co-occurrence links grow with the square of the term count
 # per Q&A pair, and related_to with the square of each term's session count.
@@ -642,12 +646,10 @@ class HistoryGraphIndex:
         stats: RefreshStats,
     ) -> None:
         for path, row in known_paths.items():
-            # Only drop units of sources that were scanned; a missing source is not a deletion.
+            # Agents clean up old transcripts, so the index may hold the only copy left: keep the session.
+            # Only sources that were scanned count; a missing source is not a deletion.
             if path not in discovered and row["source"] in scanned_sources:
-                if row["session_key"]:
-                    self._delete_session(row["session_key"])
-                self.conn.execute("DELETE FROM files WHERE path = ?", (path,))
-                self.conn.execute("DELETE FROM output_files WHERE path = ?", (path,))
+                self.conn.execute("UPDATE files SET source = ? WHERE path = ?", (GONE + row["source"], path))
                 stats.files_removed += 1
 
         for path_key, (adapter, unit) in discovered.items():
@@ -671,6 +673,7 @@ class HistoryGraphIndex:
             if old_key and not failed:
                 self._delete_session(old_key)
             if session:
+                self._drop_moved(_session_key(session["source"], session["session_id"]), path_key)
                 session_key = self._index_session(session, path_key)
                 stats.sessions_indexed += 1
                 stats.per_source[adapter.name] = stats.per_source.get(adapter.name, 0) + 1
@@ -690,8 +693,26 @@ class HistoryGraphIndex:
             else:
                 stats.files_added += 1
 
-        if stats.files_added or stats.files_changed or stats.files_removed:
+        if stats.files_added or stats.files_changed:
             self._rebuild_related_sessions()
+
+    def _drop_moved(self, session_key: str, new_path: str) -> None:
+        """A session read from a new place replaces the copy kept from the place it is gone from."""
+        gone = self.conn.execute(
+            "SELECT path FROM files WHERE session_key = ? AND path != ? AND source LIKE ?",
+            (session_key, new_path, GONE + "%"),
+        ).fetchall()
+        if gone:
+            self._delete_session(session_key)
+        for row in gone:
+            self.conn.execute("DELETE FROM files WHERE path = ?", (row["path"],))
+            self.conn.execute("DELETE FROM output_files WHERE path = ?", (row["path"],))
+
+    def reread_all(self) -> None:
+        """Make the next refresh read every transcript that still exists again."""
+        self.conn.execute("DELETE FROM output_files")  # a file without a row here counts as changed
+        self.conn.execute("UPDATE fts_state SET token = ''")  # and every message is put in the word index again
+        self.conn.commit()
 
     # The text index follows files.change_token, so it also catches up on sessions written by
     # an older version of this package that does not know about msg_fts.

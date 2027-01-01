@@ -97,7 +97,7 @@ class SearchFreshnessTests(unittest.TestCase):
     def test_a_misspelled_only_word_still_finds_the_session(self):
         self.assertEqual(self.ids("walruss"), self.ids("walrus"))
 
-    def test_text_index_follows_added_changed_and_removed_files(self):
+    def test_text_index_follows_changed_files_and_keeps_deleted_ones(self):
         self.assertEqual((self.fts("walrus"), self.fts("pelican")), (2, 2))
         _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))
         self.assertEqual(self.pending(), 1)
@@ -105,7 +105,11 @@ class SearchFreshnessTests(unittest.TestCase):
         self.assertEqual((self.fts("walrus"), self.fts("ostrich")), (2, 1))
         self.second.unlink()
         self.index.refresh(adapters=self.adapters)
-        self.assertEqual((self.fts("pelican"), self.pending()), (0, 0))
+        self.assertEqual((self.fts("pelican"), self.pending()), (2, 0))
+        self.index.conn.execute("DELETE FROM msg_fts")
+        self.index.reread_all()
+        self.index.refresh(adapters=self.adapters)
+        self.assertEqual((self.fts("pelican"), self.fts("walrus"), self.pending()), (2, 2, 0))
 
     def test_a_failed_read_keeps_the_indexed_copy(self):
         _append_jsonl(self.first, _codex_msg("user", "and the ostrich exporter"))
@@ -149,7 +153,7 @@ class SearchFreshnessTests(unittest.TestCase):
         self.assertEqual((self.fts("narwhal"), self.fts("walrus")), (1, 2))
         self.first.unlink()
         self.index.refresh(adapters=self.adapters)
-        self.assertEqual((self.fts("narwhal"), self.pending()), (0, 0))
+        self.assertEqual((self.fts("narwhal"), self.pending()), (1, 0))
 
     def test_tool_output_is_masked_in_the_index(self):
         key = "-----BEGIN PRIVATE KEY-----\n" + "narwhalkey\n" * 100 + "-----END PRIVATE KEY-----"

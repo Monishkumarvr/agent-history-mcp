@@ -82,7 +82,7 @@ Clients that support MCP prompts expose `/handoff`, `/draft-skill` and `/weekly-
 | | `draft_skill` | Deterministic Agent Skills `SKILL.md` with real example commands, failure modes and evidence. |
 | | `install_skill` | Installs to `~/.claude/skills` and `~/.agents/skills` (or project scope). Dry run unless `apply=true`; never overwrites unless `overwrite=true`. |
 | | `skill_health` | Per-agent usage, missed triggers, outcome proxies and drift for installed skills, with a keep / revise / update / retire call. |
-| Index | `refresh_history_index` | Incremental refresh or full rebuild of the derived index, with per-source counts and notes. |
+| Index | `refresh_history_index` | Incremental refresh or full re-read into the index, with per-source counts and notes. |
 
 ## CLI
 
@@ -108,7 +108,7 @@ agent-history hook pre-compact               # PreCompact hook (--source codex f
 agent-history hook session-start             # SessionStart hook: handoff, or the checkpoint after compaction
 agent-history hook pre-tool-use              # PreToolUse hook (matcher Read): log, or block, re-reads of unchanged files
 agent-history reread-guard                   # its mode and what it has counted (observe / on / off to switch)
-agent-history refresh                        # update the index now (--rebuild to start over)
+agent-history refresh                        # update the index now (--rebuild to read everything again)
 agent-history                                # runs the MCP server
 ```
 
@@ -245,7 +245,7 @@ source adapters (claude, codex, gemini, opencode, cursor)
 - **Command outcomes in a brief** are `ok`, `FAILED`, `not finished` (blocked, refused or interrupted) or `exit 1, no error shown`. Exit code 1 counts as a failure only when the output has a line that reads like an error, because `grep` and others also return 1 for "nothing found". The error shown is the last such line. An error stays listed until the same kind of command succeeds later.
 - **Memory sync** only edits the text between `<!-- agent-history:begin -->` and `<!-- agent-history:end -->`.
 
-The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to rebuild it. After upgrading, restart your agents: a server that is already running keeps the old code.
+The index is rebuilt automatically when its schema version changes. You can also run `refresh_history_index(rebuild=true)` to read every transcript again. A session stays in the index after its transcript is deleted, and a rebuild keeps it too. A schema version change does not, so keep a copy of the index if those sessions matter to you. After upgrading, restart your agents: a server that is already running keeps the old code.
 
 ## Security and privacy
 
@@ -255,7 +255,7 @@ The index is rebuilt automatically when its schema version changes. You can also
 - Redaction works by pattern, so a password with no label and an unusual shape can still get through. It can also hide harmless code such as `secret = some_function(`.
 - Writes are opt-in. `install_skill`, `sync_memory` and `save_checkpoint(apply=true)` show a dry run or diff first and write only with `apply=true`. Project-scope writes land in your repository, so review them before committing.
 - Credentials files such as `~/.codex/auth.json` are never read.
-- Redaction applies to what the tools show. The index on disk can still hold unmasked secrets from your messages, so treat `~/.agent-history-mcp/` like your history directories.
+- Redaction applies to what the tools show. The index on disk can still hold unmasked secrets from your messages, including from transcripts you have deleted since, so treat `~/.agent-history-mcp/` like your history directories. To erase everything, delete the index file there.
 
 ## Limitations
 
