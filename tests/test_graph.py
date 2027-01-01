@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_history_mcp.graph import HistoryGraphIndex, extract_graph_terms
+from agent_history_mcp.graph import OLD_GRAPH_TABLES, HistoryGraphIndex
 
 
 def _append_jsonl(path: Path, obj: dict) -> None:
@@ -26,24 +26,34 @@ def _codex_msg(role: str, text: str, ts: str = "2026-05-07T10:00:00Z") -> dict:
     }
 
 
-class GraphExtractionTests(unittest.TestCase):
-    def test_extracts_local_first_graph_terms(self):
-        text = (
-            "Fix CUDA illegal address in src/kernel.cu. "
-            "Run `pytest tests/test_cuda.py`. "
-            "ValueError: bad launch config from torch.cuda.synchronize"
-        )
-
-        terms = extract_graph_terms(text)
-        labels = {(term.kind, term.norm) for term in terms}
-
-        self.assertIn(("error", "illegal address in src/kernel"), labels)
-        self.assertIn(("path", "src/kernel.cu"), labels)
-        self.assertIn(("command", "pytest tests/test_cuda.py"), labels)
-        self.assertIn(("api", "torch.cuda.synchronize"), labels)
+def _found(index: HistoryGraphIndex, words: str) -> list[str]:
+    return [r[0] for r in index.conn.execute("SELECT DISTINCT session_id FROM msg_fts WHERE msg_fts MATCH ?", (words,))]
 
 
-class GraphRefreshTests(unittest.TestCase):
+class IndexRefreshTests(unittest.TestCase):
+    def test_compact_removes_the_old_graph_and_keeps_the_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex = Path(tmp) / ".codex"
+            (codex / "sessions").mkdir(parents=True)
+            _append_jsonl(codex / "sessions" / "rollout-a.jsonl", _codex_msg("user", "the walrus importer"))
+            index = HistoryGraphIndex(Path(tmp) / "graph.sqlite")
+            try:
+                index.refresh(codex, None)
+                for table in OLD_GRAPH_TABLES:
+                    index.conn.execute(f"CREATE TABLE {table} (x)")
+                index.conn.executemany("INSERT INTO nodes VALUES (?)", [("x" * 1000,)] * 2000)
+                index.conn.commit()
+                index.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                before = index.db_path.stat().st_size
+                index.compact()
+                self.assertLess(index.db_path.stat().st_size, before - 1_500_000)
+                tables = {r[0] for r in index.conn.execute("SELECT name FROM sqlite_master")}
+                self.assertFalse(tables & set(OLD_GRAPH_TABLES))
+                self.assertEqual(_found(index, "walrus"), ["rollout-a"])
+                self.assertEqual(index.refresh(codex, None).files_unchanged, 1)
+            finally:
+                index.close()
+
     def test_incremental_refresh_search_and_delete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -72,10 +82,7 @@ class GraphRefreshTests(unittest.TestCase):
                 self.assertEqual(unchanged.files_unchanged, 1)
                 self.assertEqual(unchanged.sessions_indexed, 0)
 
-                hits = index.search("CUDA kernel illegal address", ["codex"], max_results=3)
-                self.assertTrue(hits)
-                self.assertEqual(hits[0].session_id, "rollout-test-session")
-                self.assertTrue(hits[0].matched_topics)
+                self.assertEqual(_found(index, "CUDA kernel illegal address"), ["rollout-test-session"])
 
                 time.sleep(0.01)
                 _append_jsonl(
@@ -90,13 +97,12 @@ class GraphRefreshTests(unittest.TestCase):
                 changed = index.refresh(codex, None)
                 self.assertEqual(changed.files_changed, 1)
                 self.assertEqual(changed.sessions_indexed, 1)
-                redis_hits = index.search("redis migration timeout", ["codex"], max_results=3)
-                self.assertTrue(redis_hits)
+                self.assertTrue(_found(index, "redis migration timeout"))
 
                 session_file.unlink()
                 removed = index.refresh(codex, None)
                 self.assertEqual(removed.files_removed, 1)
-                self.assertTrue(index.search("CUDA kernel illegal address", ["codex"], max_results=3))
+                self.assertTrue(_found(index, "CUDA kernel illegal address"))
                 self.assertEqual(index.refresh(codex, None).files_removed, 0)  # noticed once, then left alone
 
                 # A rebuild reads everything again but must not lose the kept session.
@@ -105,7 +111,7 @@ class GraphRefreshTests(unittest.TestCase):
                 index.refresh(codex, None)
                 index.reread_all()
                 self.assertEqual(index.refresh(codex, None).files_changed, 1)
-                self.assertTrue(index.search("CUDA kernel illegal address", ["codex"], max_results=3))
+                self.assertTrue(_found(index, "CUDA kernel illegal address"))
 
                 # The same session turning up in another folder replaces the kept copy.
                 moved = session_file.parent / "moved" / session_file.name
@@ -113,8 +119,8 @@ class GraphRefreshTests(unittest.TestCase):
                 _append_jsonl(moved, _codex_msg("user", "Only the walrus line is left"))
                 index.refresh(codex, None)
                 self.assertEqual(len(index.session_rows()), 2)
-                self.assertTrue(index.search("walrus", ["codex"], max_results=3))
-                self.assertFalse(index.search("cudaDeviceSynchronize", ["codex"], max_results=3))
+                self.assertTrue(_found(index, "walrus"))
+                self.assertFalse(_found(index, "cudaDeviceSynchronize"))
             finally:
                 index.close()
 

@@ -18,7 +18,7 @@ from mcp.types import ToolAnnotations
 
 from . import analysis, analytics, compaction, handoff, memory_sync, skill_store, skills
 from .model import agent_home
-from .graph import HistoryGraphIndex, format_graph_hits
+from .graph import HistoryGraphIndex
 from .redact import redact
 from .search import format_hits, format_session, search_smart
 from .skills import format_skill_candidates, suggest_skill_candidates
@@ -146,29 +146,6 @@ def search_history(
 
 @mcp.tool()
 @_redacted
-def search_graph(
-    query: str,
-    sources: list[str] | str = "all",
-    max_results: int = 5,
-) -> str:
-    """
-    Search the persistent local knowledge graph built from past conversations.
-
-    Use this for relationship-heavy questions where exact keywords may differ
-    across sessions, such as "where did I solve a similar auth migration bug?".
-    sources: "all" or any of claude, codex, gemini, opencode, cursor.
-    """
-    valid = resolve_sources(sources)
-    if not valid:
-        return f"Invalid sources. Use {SOURCES_HELP}."
-
-    _refresh_history_index()
-    hits = _get_graph_index().search(query, valid, max_results)
-    return format_graph_hits(hits, query)
-
-
-@mcp.tool()
-@_redacted
 def list_sessions(
     source: str = "all",
     limit: int = 50,
@@ -263,7 +240,7 @@ def _refresh_report(rebuild: bool = False, wait: bool = True) -> str:
         "SELECT source, COUNT(*) AS n FROM sessions GROUP BY source ORDER BY source"
     ).fetchall()
     lines = [
-        f"History graph index refreshed at {db_path}",
+        f"History index refreshed at {db_path}",
         f"files_seen     : {stats['files_seen']}",
         f"files_added    : {stats['files_added']}",
         f"files_changed  : {stats['files_changed']}",
@@ -285,15 +262,14 @@ def suggest_skills(
     max_candidates: int = 5,
     min_sessions: int = 2,
     days_back: int | None = None,
-    include_workflows: bool = True,
     project: str | None = None,
 ) -> str:
     """
     Suggest reusable skills from repeated work across all your agents.
 
-    Combines repeated multi-step tool workflows (the same commands/edits in the
-    same order across sessions) with recurring topic clusters, then checks each
-    against your installed skills: create, update <existing>, or skip.
+    Finds repeated multi-step tool workflows (the same commands/edits in the same
+    order across sessions), then checks each against your installed skills:
+    create, update <existing>, or skip.
     Returns ranked ideas with steps, triggers and evidence sessions. Never
     writes files or calls a model; use draft_skill next.
     """
@@ -309,7 +285,6 @@ def suggest_skills(
         max_candidates=max_candidates,
         min_sessions=min_sessions,
         days_back=days_back,
-        include_workflows=include_workflows,
         project=root,
         installed=skill_store.discover_installed_skills(handoff.resolve_project(project)),
     )
@@ -544,7 +519,7 @@ def analyze_sessions(
     Analyze your coding-agent sessions: active time, tokens, tool mix, top and
     failing commands, most edited files, friction (retry loops, corrections,
     interrupts, rejected tool calls, compactions) and a directional comparison
-    of agents on shared topics.
+    of agents on shared projects.
 
     project: limit to one repository (omit for all projects).
     group_by: project | source | day | model.
@@ -562,7 +537,7 @@ def _report_sections(valid: list[str], root: str | None, days_back: int | None) 
     index = _get_graph_index()
     candidates = suggest_skill_candidates(
         index, sources=valid, max_candidates=6, min_sessions=2, days_back=days_back,
-        include_workflows=True, project=root, installed=skill_store.discover_installed_skills(root),
+        project=root, installed=skill_store.discover_installed_skills(root),
     )
     rules = memory_sync.suggest_rules(index, root, valid, days_back, 2)
     health = skills.skill_health(index, skill_store.discover_installed_skills(root), days_back, root)

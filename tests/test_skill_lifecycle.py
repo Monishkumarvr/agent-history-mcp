@@ -68,8 +68,8 @@ class WorkflowMiningTests(unittest.TestCase):
         self.assertFalse(any(p.steps == ("shell:pytest", "edit:.py", "shell:pytest") for p in patterns))
 
     def test_candidates_draft_and_overlap(self):
-        candidates = suggest_skill_candidates(self.index, None, 5, 2, include_workflows=True, installed=[])
-        workflow = next(c for c in candidates if c.kind == "workflow")
+        candidates = suggest_skill_candidates(self.index, None, 5, 2, installed=[])
+        workflow = candidates[0]
         self.assertEqual(workflow.action, "create")
         self.assertIn("release", workflow.slug)
 
@@ -79,6 +79,7 @@ class WorkflowMiningTests(unittest.TestCase):
         self.assertEqual(meta["name"], workflow.slug)
         self.assertIn("`twine upload --skip-existing dist/*`", draft)
         self.assertIn("## Known failure modes", draft)
+        self.assertEqual(suggest_skill_candidates(self.index, ["gemini"], 5, 2), [])
         self.assertIs(find_candidate(self.index, workflow.candidate_id), workflow)
 
         home = self.root / "home"
@@ -90,8 +91,8 @@ class WorkflowMiningTests(unittest.TestCase):
             encoding="utf-8",
         )
         installed = discover_installed_skills(None, home)
-        again = suggest_skill_candidates(self.index, None, 5, 2, include_workflows=True, installed=installed)
-        workflow = next(c for c in again if c.kind == "workflow")
+        again = suggest_skill_candidates(self.index, None, 5, 2, installed=installed)
+        workflow = next(c for c in again if c.slug == workflow.slug)
         self.assertIn(workflow.action, ("skip", "update"))
         self.assertEqual(workflow.overlap_with, "pypi-release")
 

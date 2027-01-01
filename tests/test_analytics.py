@@ -55,11 +55,11 @@ class AnalyticsTests(unittest.TestCase):
 
     def test_cross_agent_comparison_and_html(self):
         result = analyze(self.index, None, None, days_back=None)
-        self.assertTrue(result.comparison)
-        self.assertTrue(all(len(item["per_source"]) >= 2 for item in result.comparison))
+        self.assertEqual([(c["project"], c["sessions"]) for c in result.comparison], [(self.project, 3)])
+        self.assertEqual({k: v["sessions"] for k, v in result.comparison[0]["per_source"].items()}, {"claude": 1, "codex": 2})
         page = render_html(result, [("Skill candidates", [("Docker Workflow", "seen in 3 sessions")])])
         self.assertTrue(page.startswith("<!doctype html>"))
-        self.assertIn("Same topic, different agents", page)
+        self.assertIn("Same project, different agents", page)
         self.assertIn("Docker Workflow", page)
         self.assertIn("prefers-color-scheme:dark", page)
 
